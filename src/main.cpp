@@ -3,6 +3,7 @@
 #include "header_codec.hpp"
 #include "dna_codec.hpp"
 #include "qual_codec.hpp"
+#include "rans_avx2.hpp"
 #include "paq_qual_codec.hpp"
 #include "ref_dna_codec.hpp"
 #include "bio_lossy.hpp"
@@ -190,16 +191,20 @@ static std::vector<uint8_t> compress_block(
         }
         {
             auto t0 = std::chrono::steady_clock::now();
-            RangeEncoder rc_qual(blk.total_bases / 3 + 4096);
-            if (ultra_mode) {
-                PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
+            if (fast_mode && !ultra_mode && !use_ref && blk.total_bases >= 4096) {
+                RansAvx2QualCodec::encode_block(qual_out, active_data, blk.records, blk.total_bases, qual_alpha, qual_mode_sym);
             } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
+                RangeEncoder rc_qual(blk.total_bases / 3 + 4096);
+                if (ultra_mode) {
+                    PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
+                } else {
+                    std::vector<uint8_t> empty_mm;
+                    ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
+                }
+                rc_qual.finish();
+                qual_out = std::move(rc_qual.out);
             }
-            rc_qual.finish();
             qual_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            qual_out = std::move(rc_qual.out);
         }
     };
 
@@ -410,12 +415,16 @@ static bool decompress_block(
             dh.plus_off.push_back(dh.plus_buf.size());
         }
         {
-            RangeDecoder rc_qual(qual_ptr, qual_sz);
-            if (ultra_mode) {
-                PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, done_ptr);
+            if ((dna_flags & 8u) && !ultra_mode && !use_ref && total_bases >= 4096) {
+                RansAvx2QualCodec::decode_block(qual_ptr, qual_sz, total_bases, qual_alpha, qual_mode_sym, quals);
             } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, done_ptr);
+                RangeDecoder rc_qual(qual_ptr, qual_sz);
+                if (ultra_mode) {
+                    PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, done_ptr);
+                } else {
+                    std::vector<uint8_t> empty_mm;
+                    ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, done_ptr);
+                }
             }
         }
     };
