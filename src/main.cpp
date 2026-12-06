@@ -173,6 +173,21 @@ static std::vector<uint8_t> compress_block(
     std::vector<uint8_t> hdr_out;
     std::vector<uint8_t> qual_out;
 
+    uint64_t avg_len = blk.records.empty() ? 0 : (blk.total_bases / blk.records.size());
+    bool qual_first = false;
+    if (use_ref && !ultra_mode && avg_len <= 300 && blk.total_bases > 0) {
+        bool qseen[256]{};
+        int qcnt = 0;
+        for (const auto& rec : blk.records) {
+            const uint8_t* qp = active_data + rec.qual.off;
+            uint32_t n = rec.qual.len;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!qseen[qp[i]]) { qseen[qp[i]] = true; ++qcnt; }
+            }
+        }
+        qual_first = (qcnt > 1 && qcnt <= 64);
+    }
+
     auto encode_hdr_qual_fn = [&]() {
         if (!canonical_hdr) {
             auto t0 = std::chrono::steady_clock::now();
@@ -195,7 +210,7 @@ static std::vector<uint8_t> compress_block(
                 PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
             } else {
                 std::vector<uint8_t> empty_mm;
-                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
+                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym, qual_first);
             }
             rc_qual.finish();
             qual_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -216,7 +231,7 @@ static std::vector<uint8_t> compress_block(
         auto t0 = std::chrono::steady_clock::now();
         if (use_ref) {
             RangeEncoder rc_dna(blk.total_bases / 4 + 4096);
-            RefPanGraphCodec::encode_block(rc_dna, active_data, blk, *ref_graph, base_idx);
+            RefPanGraphCodec::encode_block(rc_dna, active_data, blk, *ref_graph, base_idx, qual_first);
             rc_dna.finish();
             dna_out = std::move(rc_dna.out);
         } else {
@@ -386,10 +401,15 @@ static bool decompress_block(
     seqs.resize(total_bases); // pre-allocated so pointer is immutable during streaming!
     std::vector<uint8_t> mismatch_flags;
     std::vector<uint8_t>& quals = ws.quals;
+    quals.resize(total_bases); // pre-allocated so pointer is immutable during qual_first streaming!
     DecodedHeaders dh;
     std::atomic<uint32_t> dna_reads_done{0};
+    std::atomic<uint32_t> qual_reads_done{0};
 
-    auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* done_ptr) {
+    uint64_t avg_len = lengths.empty() ? 0 : (total_bases / lengths.size());
+    bool qual_first = (use_ref && !ultra_mode && avg_len <= 300 && total_bases > 0 && qa_sz > 1 && qa_sz <= 64);
+
+    auto decode_hdrs_fn = [&]() {
         if (!canonical_hdr) {
             dh.hdr_buf.reserve(static_cast<size_t>(num_reads) * 48);
             dh.hdr_off.reserve(static_cast<size_t>(num_reads) + 1);
@@ -409,37 +429,54 @@ static bool decompress_block(
             dh.hdr_off.push_back(dh.hdr_buf.size());
             dh.plus_off.push_back(dh.plus_buf.size());
         }
-        {
+    };
+
+    auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* dna_done_ptr, std::atomic<uint32_t>* qual_done_ptr) {
+        if (qual_first) {
+            RangeDecoder rc_qual(qual_ptr, qual_sz);
+            std::vector<uint8_t> empty_mm;
+            ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, nullptr, true, qual_done_ptr);
+            decode_hdrs_fn();
+        } else {
+            decode_hdrs_fn();
             RangeDecoder rc_qual(qual_ptr, qual_sz);
             if (ultra_mode) {
-                PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, done_ptr);
+                PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, dna_done_ptr);
             } else {
                 std::vector<uint8_t> empty_mm;
-                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, done_ptr);
+                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, dna_done_ptr, false, nullptr);
             }
         }
     };
 
     std::atomic<bool> dna_ok{true};
-    auto decode_dna_fn = [&](std::atomic<uint32_t>* done_ptr) {
+    auto decode_dna_fn = [&](std::atomic<uint32_t>* dna_done_ptr, const std::atomic<uint32_t>* qual_done_ptr) {
         if (use_ref) {
             RangeDecoder rc_dna(dna_ptr, dna_sz);
-            RefPanGraphCodec::decode_block(rc_dna, lengths, *ref_graph, seqs, done_ptr);
+            RefPanGraphCodec::decode_block(rc_dna, lengths, *ref_graph, seqs, dna_done_ptr,
+                                           qual_first ? quals.data() : nullptr,
+                                           qual_first ? qual_done_ptr : nullptr);
         } else {
-            if (!ws.dcodec.decode_block_streams(dna_ptr, dna_sz, lengths, total_bases, dna_flags, seqs, mismatch_flags, done_ptr)) {
+            if (!ws.dcodec.decode_block_streams(dna_ptr, dna_sz, lengths, total_bases, dna_flags, seqs, mismatch_flags, dna_done_ptr)) {
                 dna_ok = false;
-                if (done_ptr) done_ptr->store(num_reads, std::memory_order_release);
+                if (dna_done_ptr) dna_done_ptr->store(num_reads, std::memory_order_release);
             }
         }
     };
 
     if (threads >= 2) {
-        auto hq_fut = std::async(std::launch::async, decode_hdr_qual_fn, &dna_reads_done);
-        decode_dna_fn(&dna_reads_done);
+        auto hq_fut = std::async(std::launch::async, decode_hdr_qual_fn,
+                                 qual_first ? nullptr : &dna_reads_done,
+                                 qual_first ? &qual_reads_done : nullptr);
+        decode_dna_fn(qual_first ? nullptr : &dna_reads_done,
+                      qual_first ? &qual_reads_done : nullptr);
         hq_fut.get();
+    } else if (qual_first) {
+        decode_hdr_qual_fn(nullptr, nullptr);
+        decode_dna_fn(nullptr, nullptr);
     } else {
-        decode_dna_fn(nullptr);
-        decode_hdr_qual_fn(nullptr);
+        decode_dna_fn(nullptr, nullptr);
+        decode_hdr_qual_fn(nullptr, nullptr);
     }
     if (!dna_ok) return false;
 

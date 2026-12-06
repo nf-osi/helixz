@@ -637,7 +637,8 @@ struct QualCodec {
     void encode_short_impl(
         RangeEncoder& rc, const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
-        const uint8_t* char_to_id, int q_alpha, int mode_id)
+        const uint8_t* char_to_id, int q_alpha, int mode_id,
+        bool ignore_seq = false)
     {
         for (const auto& rec : records) {
             const uint8_t* seq = raw_data + rec.seq.off;
@@ -654,7 +655,7 @@ struct QualCodec {
 
             for (uint32_t p = 0; p < rlen; ++p) {
                 int q = char_to_id[qual[p]];
-                if (__builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
+                if (!ignore_seq && __builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
@@ -791,7 +792,8 @@ struct QualCodec {
         const std::vector<FastqRecordView>& records,
         const std::vector<uint8_t>& /*mismatch_flags*/,
         std::vector<uint8_t>& out_alphabet,
-        uint8_t& out_mode_sym)
+        uint8_t& out_mode_sym,
+        bool ignore_seq = false)
     {
         uint64_t counts[256]{};
         uint64_t total_bases = 0;
@@ -835,9 +837,9 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-            else                     encode_short_impl<2>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, char_to_id, q_alpha, mode_id, ignore_seq);
+            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, char_to_id, q_alpha, mode_id, ignore_seq);
+            else                     encode_short_impl<2>(rc, raw_data, records, char_to_id, q_alpha, mode_id, ignore_seq);
             return;
         }
 
@@ -878,16 +880,23 @@ struct QualCodec {
         RangeDecoder& rc, const std::vector<uint32_t>& lengths,
         const std::vector<uint8_t>& seqs, const uint8_t* alpha_ptr,
         int q_alpha, int mode_id, uint8_t* out_qptr,
-        const std::atomic<uint32_t>* dna_reads_done)
+        const std::atomic<uint32_t>* dna_reads_done,
+        bool ignore_seq = false,
+        std::atomic<uint32_t>* qual_reads_done = nullptr)
     {
         const uint32_t nreads = static_cast<uint32_t>(lengths.size());
         uint64_t g_base = 0;
 
         for (uint32_t ri = 0; ri < nreads; ++ri) {
-            wait_for_read(dna_reads_done, ri);
+            if (!ignore_seq) wait_for_read(dna_reads_done, ri);
             uint32_t rlen = lengths[ri];
-            if (rlen == 0) continue;
-            const uint8_t* seq = seqs.data() + g_base;
+            if (rlen == 0) {
+                if (qual_reads_done && (((ri + 1) & 31u) == 0 || ri + 1 == nreads)) {
+                    qual_reads_done->store(ri + 1, std::memory_order_release);
+                }
+                continue;
+            }
+            const uint8_t* seq = ignore_seq ? nullptr : (seqs.data() + g_base);
             const uint32_t eff_len = std::max<uint32_t>(1, rlen);
             const uint32_t t35 = (35u * eff_len + 99u) / 100u;
             const uint32_t t65 = (65u * eff_len + 99u) / 100u;
@@ -898,7 +907,7 @@ struct QualCodec {
 
             for (uint32_t p = 0; p < rlen; ++p, ++g_base) {
                 int q = 0;
-                if (__builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
+                if (!ignore_seq && __builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
@@ -929,7 +938,11 @@ struct QualCodec {
                 ewma_d += ((diff * 16) - ewma_d) >> 3;
                 q3 = q2; q2 = q1; q1 = q;
             }
+            if (qual_reads_done && (((ri + 1) & 31u) == 0 || ri + 1 == nreads)) {
+                qual_reads_done->store(ri + 1, std::memory_order_release);
+            }
         }
+        if (qual_reads_done) qual_reads_done->store(nreads, std::memory_order_release);
     }
 
     template <bool IS_HIFI>
@@ -1038,14 +1051,20 @@ struct QualCodec {
         const std::vector<uint8_t>& alphabet,
         uint8_t mode_sym,
         std::vector<uint8_t>& out_quals,
-        const std::atomic<uint32_t>* dna_reads_done = nullptr)
+        const std::atomic<uint32_t>* dna_reads_done = nullptr,
+        bool ignore_seq = false,
+        std::atomic<uint32_t>* qual_reads_done = nullptr)
     {
         uint64_t total_bases = seqs.size();
-        out_quals.resize(total_bases);
+        if (out_quals.size() != total_bases) out_quals.resize(total_bases);
         int q_alpha = static_cast<int>(alphabet.size());
-        if (q_alpha == 0 || total_bases == 0) return;
+        if (q_alpha == 0 || total_bases == 0) {
+            if (qual_reads_done) qual_reads_done->store(static_cast<uint32_t>(lengths.size()), std::memory_order_release);
+            return;
+        }
         if (q_alpha == 1) {
             std::memset(out_quals.data(), alphabet[0], total_bases);
+            if (qual_reads_done) qual_reads_done->store(static_cast<uint32_t>(lengths.size()), std::memory_order_release);
             return;
         }
 
@@ -1064,9 +1083,9 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else                     decode_short_impl<2>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, ignore_seq, qual_reads_done);
+            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, ignore_seq, qual_reads_done);
+            else                     decode_short_impl<2>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, ignore_seq, qual_reads_done);
             return;
         }
 
@@ -1086,6 +1105,7 @@ struct QualCodec {
 
         if (is_hifi) decode_long_impl<true>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
         else         decode_long_impl<false>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+        if (qual_reads_done) qual_reads_done->store(static_cast<uint32_t>(lengths.size()), std::memory_order_release);
     }
 };
 

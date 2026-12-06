@@ -510,19 +510,37 @@ struct RefPanGraphCodec {
         }
     };
 
+    static inline int qual_bin4(uint8_t qch) {
+        int qp = static_cast<int>(qch) - 33;
+        if (qp <= 5) return 0;
+        if (qp <= 15) return 1;
+        if (qp <= 27) return 2;
+        return 3;
+    }
+
+    static inline void wait_qual_read(const std::atomic<uint32_t>* ready_ptr, uint32_t ri) {
+        if (!ready_ptr) return;
+        if (__builtin_expect(ready_ptr->load(std::memory_order_acquire) > ri, 1)) return;
+        while (ready_ptr->load(std::memory_order_acquire) <= ri) {
+            // brief spin
+        }
+    }
+
     static void encode_block(
         RangeEncoder& rc,
         const uint8_t* raw_buf,
         const FastqBlock& blk,
         const std::string& ref_graph,
-        const BaseRefIndex* base_idx = nullptr)
+        const BaseRefIndex* base_idx = nullptr,
+        bool use_qual_ctx = false)
     {
         LiveGraph g;
         if (base_idx) g.init_from_base(base_idx);
         else          g.init(ref_graph, true);
 
-        BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
-        BitModel bm_match[4][8];
+        BitModel bm_mapped, bm_strand, bm_near_pos;
+        BitModel bm_non_acgt[4];
+        BitModel bm_match[4][8][4];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
@@ -535,6 +553,7 @@ struct RefPanGraphCodec {
 
         for (const auto& rec : blk.records) {
             const uint8_t* s = raw_buf + rec.seq.off;
+            const uint8_t* q = use_qual_ctx ? (raw_buf + rec.qual.off) : nullptr;
             uint32_t L = rec.seq.len;
 
             auto anc = g.map_initial(s, L);
@@ -543,12 +562,13 @@ struct RefPanGraphCodec {
                 uint32_t ctx = 0;
                 nov.assign(L, 0);
                 for (uint32_t j = 0; j < L; ++j) {
+                    int qb4 = q ? qual_bin4(q[j]) : 3;
                     int b = base_to_2b(s[j]);
                     if (b < 0) {
-                        bm_non_acgt.encode(rc, 1, 5);
+                        bm_non_acgt[qb4].encode(rc, 1, 5);
                         bt_raw.encode(rc, s[j], 5);
                     } else {
-                        bm_non_acgt.encode(rc, 0, 5);
+                        bm_non_acgt[qb4].encode(rc, 0, 5);
                         m_unmapped[ctx & 65535].encode(rc, b);
                         ctx = (ctx << 2) | b;
                         nov[j] = static_cast<uint8_t>(b);
@@ -592,14 +612,15 @@ struct RefPanGraphCodec {
                     pbin_acc += 8;
                     while (__builtin_expect(pbin_acc >= eff_L, 0)) { pbin_acc -= eff_L; if (pbin < 7) ++pbin; }
                 }
+                int qb4 = q ? qual_bin4(q[j]) : 3;
                 int qb = base_to_2b(s[j]);
                 if (__builtin_expect(qb < 0, 0)) {
-                    bm_non_acgt.encode(rc, 1, 5);
+                    bm_non_acgt[qb4].encode(rc, 1, 5);
                     bt_raw.encode(rc, s[j], 5);
                     rpos += step; streak = 0;
                     continue;
                 }
-                bm_non_acgt.encode(rc, 0, 5);
+                bm_non_acgt[qb4].encode(rc, 0, 5);
 
                 if (__builtin_expect(is_long && mm_win >= 2 && j + K <= L, 0)) {
                     auto loc = g.find_local(s, L, j, rpos, anc.rc);
@@ -620,7 +641,7 @@ struct RefPanGraphCodec {
                 int rb = in_b ? (gseq[rpos] ^ rc_xor) : 0;
                 int mbin = (streak == 0) ? 0 : (streak < 4 ? 1 : (streak < 16 ? 2 : 3));
                 bool is_m = (qb == rb);
-                bm_match[mbin][pbin].encode(rc, is_m ? 1 : 0, 5);
+                bm_match[mbin][pbin][qb4].encode(rc, is_m ? 1 : 0, 5);
 
                 if (is_m) {
                     streak++; mm_win = 0; prev_b = qb; rpos += step;
@@ -684,7 +705,9 @@ struct RefPanGraphCodec {
         const std::vector<uint32_t>& lengths,
         const std::string& ref_graph,
         std::vector<uint8_t>& dna_out,
-        std::atomic<uint32_t>* ready_reads = nullptr)
+        std::atomic<uint32_t>* ready_reads = nullptr,
+        const uint8_t* qual_flat = nullptr,
+        const std::atomic<uint32_t>* qual_ready = nullptr)
     {
         uint64_t total_bases = 0;
         for (uint32_t l : lengths) total_bases += l;
@@ -693,8 +716,9 @@ struct RefPanGraphCodec {
         LiveGraph g;
         g.init(ref_graph, false); // ZERO hash table on decoder!
 
-        BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
-        BitModel bm_match[4][8];
+        BitModel bm_mapped, bm_strand, bm_near_pos;
+        BitModel bm_non_acgt[4];
+        BitModel bm_match[4][8][4];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
@@ -707,14 +731,17 @@ struct RefPanGraphCodec {
         std::vector<uint8_t> nov;
 
         for (size_t ri = 0; ri < lengths.size(); ++ri) {
+            if (qual_flat) wait_qual_read(qual_ready, static_cast<uint32_t>(ri));
             uint32_t L = lengths[ri];
             uint8_t* dst = dna_out.data() + base_off;
+            const uint8_t* q = qual_flat ? (qual_flat + base_off) : nullptr;
 
             if (!bm_mapped.decode(rd, 5)) {
                 uint32_t ctx = 0;
                 nov.assign(L, 0);
                 for (uint32_t j = 0; j < L; ++j) {
-                    if (bm_non_acgt.decode(rd, 5)) {
+                    int qb4 = q ? qual_bin4(q[j]) : 3;
+                    if (bm_non_acgt[qb4].decode(rd, 5)) {
                         dst[j] = static_cast<uint8_t>(bt_raw.decode(rd, 5));
                     } else {
                         int b = m_unmapped[ctx & 65535].decode(rd);
@@ -761,7 +788,8 @@ struct RefPanGraphCodec {
                     pbin_acc += 8;
                     while (__builtin_expect(pbin_acc >= eff_L, 0)) { pbin_acc -= eff_L; if (pbin < 7) ++pbin; }
                 }
-                if (__builtin_expect(bm_non_acgt.decode(rd, 5) != 0, 0)) {
+                int qb4 = q ? qual_bin4(q[j]) : 3;
+                if (__builtin_expect(bm_non_acgt[qb4].decode(rd, 5) != 0, 0)) {
                     dst[j] = static_cast<uint8_t>(bt_raw.decode(rd, 5));
                     rpos += step; streak = 0;
                     continue;
@@ -779,7 +807,7 @@ struct RefPanGraphCodec {
                 int rb = in_b ? (gseq[rpos] ^ rc_xor) : 0;
                 int mbin = (streak == 0) ? 0 : (streak < 4 ? 1 : (streak < 16 ? 2 : 3));
                 int qb;
-                if (__builtin_expect(bm_match[mbin][pbin].decode(rd, 5) != 0, 1)) {
+                if (__builtin_expect(bm_match[mbin][pbin][qb4].decode(rd, 5) != 0, 1)) {
                     qb = rb; streak++; mm_win = 0; prev_b = qb; rpos += step;
                 } else {
                     streak = 0;
