@@ -131,7 +131,23 @@ struct DnaCodec {
     }
 
     std::vector<uint8_t> hist_buf;
+    std::vector<uint8_t> vote_buf;
     bool initialized_once = false;
+
+    static inline void causal_vote(uint8_t* hptr, uint8_t* vptr, int64_t rpos, uint8_t alt) {
+        uint8_t v = vptr[rpos];
+        if (__builtin_expect(v == 0xFFu, 0)) return;
+        uint8_t cnt = v & 3u;
+        if (cnt == 0) {
+            vptr[rpos] = static_cast<uint8_t>((alt << 2) | 1u);
+        } else if ((v >> 2) == alt) {
+            // 2nd agreeing alternate base -> denoise hist_buf in-place and lock against oscillation!
+            hptr[rpos] = alt;
+            vptr[rpos] = 0xFFu;
+        } else {
+            vptr[rpos] = static_cast<uint8_t>((alt << 2) | 1u);
+        }
+    }
 
     void init_tables(uint64_t total_bases, uint32_t sample_mask, bool& use_o11, bool fast_mode) {
         if (initialized_once) {
@@ -567,7 +583,9 @@ struct DnaCodec {
         uint32_t sample_mask)
     {
         hist_buf.resize(total_bases + records.size() + 32);
+        vote_buf.assign(hist_buf.size(), 0);
         uint8_t* const hptr = hist_buf.data();
+        uint8_t* const vptr = vote_buf.data();
         size_t hlen = 0;
         hptr[hlen++] = 4;
 
@@ -816,7 +834,10 @@ struct DnaCodec {
                             int sub_idx = code - (code > pred ? 1 : 0);
                             int sctx = (pred << 2) | (ctx_bases & 3u);
                             sub_model[sctx].encode(rc, sub_idx);
-                            if (err_type == 0) ref_pos += ref_dir;
+                            if (err_type == 0) {
+                                if (streak >= 3) causal_vote(hptr, vptr, ref_pos, static_cast<uint8_t>(code ^ ref_xor));
+                                ref_pos += ref_dir;
+                            }
                         }
                         streak = 0;
                         err_win = ((err_win << 1) | 1u) & (long_read ? 0x3FFu : 0xFFu);
@@ -921,7 +942,9 @@ struct DnaCodec {
         std::atomic<uint32_t>* reads_done_ptr)
     {
         hist_buf.resize(total_bases + lengths.size() + 32);
+        vote_buf.assign(hist_buf.size(), 0);
         uint8_t* const hptr = hist_buf.data();
+        uint8_t* const vptr = vote_buf.data();
         size_t hlen = 0;
         hptr[hlen++] = 4;
 
@@ -1086,7 +1109,10 @@ struct DnaCodec {
                             int sctx = (pred << 2) | (ctx_bases & 3u);
                             int sub_idx = sub_model[sctx].decode(rc);
                             code = static_cast<uint8_t>(sub_idx + (sub_idx >= pred ? 1 : 0));
-                            if (err_type == 0) ref_pos += ref_dir;
+                            if (err_type == 0) {
+                                if (streak >= 3) causal_vote(hptr, vptr, ref_pos, static_cast<uint8_t>(code ^ ref_xor));
+                                ref_pos += ref_dir;
+                            }
                         }
                         streak = 0;
                         err_win = ((err_win << 1) | 1u) & (long_read ? 0x3FFu : 0xFFu);
@@ -1285,7 +1311,9 @@ struct DnaCodec {
         const size_t hcap = static_cast<size_t>(total_bases) + nreads + 32;
         hist_buf.resize(hcap);
         std::memset(hist_buf.data(), 4, hcap);
+        vote_buf.assign(hcap, 0);
         uint8_t* const hptr = hist_buf.data();
+        uint8_t* const vptr = vote_buf.data();
 
         std::vector<size_t> hist_off(nreads + 1);
         hist_off[0] = 1;
@@ -1526,7 +1554,10 @@ struct DnaCodec {
                                 int sub_idx = code - (code > pred ? 1 : 0);
                                 int sctx = (pred << 2) | (L.ctx_bases & 3u);
                                 sub_model[sctx].encode(rc, sub_idx);
-                                if (err_type == 0) L.ref_pos += L.ref_dir;
+                                if (err_type == 0) {
+                                    if (L.streak >= 3) causal_vote(hptr, vptr, L.ref_pos, static_cast<uint8_t>(code ^ L.ref_xor));
+                                    L.ref_pos += L.ref_dir;
+                                }
                             }
                             L.streak = 0;
                             L.err_win = ((L.err_win << 1) | 1u) & (long_read ? 0x3FFu : 0xFFu);
@@ -1594,7 +1625,9 @@ struct DnaCodec {
         const size_t hcap = static_cast<size_t>(total_bases) + nreads + 32;
         hist_buf.resize(hcap);
         std::memset(hist_buf.data(), 4, hcap);
+        vote_buf.assign(hcap, 0);
         uint8_t* const hptr = hist_buf.data();
+        uint8_t* const vptr = vote_buf.data();
 
         std::vector<size_t> hist_off(nreads + 1);
         std::vector<uint64_t> seq_off(nreads + 1);
@@ -1804,7 +1837,10 @@ struct DnaCodec {
                                 int sctx = (pred << 2) | (L.ctx_bases & 3u);
                                 int sub_idx = sub_model[sctx].decode(rc);
                                 code = static_cast<uint8_t>(sub_idx + (sub_idx >= pred ? 1 : 0));
-                                if (err_type == 0) L.ref_pos += L.ref_dir;
+                                if (err_type == 0) {
+                                    if (L.streak >= 3) causal_vote(hptr, vptr, L.ref_pos, static_cast<uint8_t>(code ^ L.ref_xor));
+                                    L.ref_pos += L.ref_dir;
+                                }
                             }
                             L.streak = 0;
                             L.err_win = ((L.err_win << 1) | 1u) & (long_read ? 0x3FFu : 0xFFu);
