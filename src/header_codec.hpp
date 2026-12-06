@@ -124,6 +124,7 @@ struct HeaderColState {
 
 struct HeaderCodecState {
     BitModel same_struct_bm;
+    BitModel mate_r2_bm;
     CleanIntCoder raw_len_coder;
     std::vector<BitTreeModel<8>> byte_o1; // 256 contexts
     FastCDF hex_cdf;
@@ -132,6 +133,8 @@ struct HeaderCodecState {
     int prev_nt = -1;
     uint8_t prev_delims[MAX_HDR_COLS]{};
     uint8_t prev_is_uint[MAX_HDR_COLS]{};
+    std::string prev_r1_hdr;
+    bool prev_was_r1 = false;
 
     // Plus-line model
     Model4 plus_mode_model[4];
@@ -180,7 +183,29 @@ struct HeaderCodecState {
         }
     }
 
-    void encode_header(RangeEncoder& rc, const uint8_t* data, uint32_t len) {
+    inline void update_r1_cache(const uint8_t* data, uint32_t len) {
+        if (len >= 2 && data[len - 2] == '/' && data[len - 1] == '1') {
+            prev_was_r1 = true;
+            prev_r1_hdr.assign(reinterpret_cast<const char*>(data), len);
+        } else {
+            prev_was_r1 = false;
+        }
+    }
+
+    void encode_header(RangeEncoder& rc, const uint8_t* data, uint32_t len, bool* out_is_mate_r2 = nullptr) {
+        if (out_is_mate_r2) *out_is_mate_r2 = false;
+        if (prev_was_r1) {
+            bool is_r2 = (len == prev_r1_hdr.size() && len >= 2 &&
+                          data[len - 1] == '2' &&
+                          std::memcmp(data, prev_r1_hdr.data(), len - 1) == 0);
+            mate_r2_bm.encode(rc, is_r2 ? 1 : 0, 5);
+            if (is_r2) {
+                prev_was_r1 = false;
+                if (out_is_mate_r2) *out_is_mate_r2 = true;
+                return; // Keep cols at R1 state for smooth R1->R1 deltas!
+            }
+        }
+
         HeaderToken toks[MAX_HDR_COLS];
         int nt = tokenize_header(data, len, toks);
 
@@ -203,6 +228,7 @@ struct HeaderCodecState {
             } else {
                 prev_nt = -1;
             }
+            update_r1_cache(data, len);
             return;
         }
 
@@ -259,9 +285,22 @@ struct HeaderCodecState {
                 }
             }
         }
+        update_r1_cache(data, len);
     }
 
-    void decode_header(RangeDecoder& rc, std::vector<uint8_t>& out) {
+    void decode_header(RangeDecoder& rc, std::vector<uint8_t>& out, bool* out_is_mate_r2 = nullptr) {
+        if (out_is_mate_r2) *out_is_mate_r2 = false;
+        if (prev_was_r1) {
+            if (mate_r2_bm.decode(rc, 5)) {
+                size_t n = prev_r1_hdr.size();
+                out.insert(out.end(), prev_r1_hdr.begin(), prev_r1_hdr.end());
+                out.back() = '2';
+                prev_was_r1 = false;
+                if (out_is_mate_r2) *out_is_mate_r2 = true;
+                return;
+            }
+        }
+
         size_t start_off = out.size();
         int match_struct = same_struct_bm.decode(rc, 5);
         if (!match_struct) {
@@ -274,6 +313,7 @@ struct HeaderCodecState {
             } else {
                 prev_nt = -1;
             }
+            update_r1_cache(out.data() + start_off, len);
             return;
         }
 
@@ -343,6 +383,7 @@ struct HeaderCodecState {
                 out.push_back(prev_delims[c]);
             }
         }
+        update_r1_cache(out.data() + start_off, static_cast<uint32_t>(out.size() - start_off));
     }
 
     void encode_plus(RangeEncoder& rc, const uint8_t* plus, uint32_t plen,

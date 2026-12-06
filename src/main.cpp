@@ -173,34 +173,49 @@ static std::vector<uint8_t> compress_block(
     std::vector<uint8_t> hdr_out;
     std::vector<uint8_t> qual_out;
 
-    auto encode_hdr_qual_fn = [&]() {
+    std::vector<uint8_t> is_mate_r2;
+    auto encode_hdr_fn = [&]() {
         if (!canonical_hdr) {
             auto t0 = std::chrono::steady_clock::now();
             RangeEncoder rc_hdr(blk.total_header_bytes / 4 + 4096);
             HeaderCodecState hstate;
-            for (const auto& rec : blk.records) {
+            is_mate_r2.assign(blk.records.size(), 0);
+            for (size_t ri = 0; ri < blk.records.size(); ++ri) {
+                const auto& rec = blk.records[ri];
                 const uint8_t* hp = active_data + rec.header.off;
                 const uint8_t* pp = active_data + rec.plus.off;
-                hstate.encode_header(rc_hdr, hp, rec.header.len);
+                bool is_r2 = false;
+                hstate.encode_header(rc_hdr, hp, rec.header.len, &is_r2);
+                is_mate_r2[ri] = is_r2 ? 1u : 0u;
                 hstate.encode_plus(rc_hdr, pp, rec.plus.len, hp, rec.header.len);
             }
             rc_hdr.finish();
             hdr_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             hdr_out = std::move(rc_hdr.out);
         }
-        {
-            auto t0 = std::chrono::steady_clock::now();
-            RangeEncoder rc_qual(blk.total_bases / 3 + 4096);
-            if (ultra_mode) {
-                PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
-            } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
-            }
-            rc_qual.finish();
-            qual_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            qual_out = std::move(rc_qual.out);
+    };
+
+    auto encode_qual_fn = [&]() {
+        auto t0 = std::chrono::steady_clock::now();
+        RangeEncoder rc_qual(blk.total_bases / 3 + 4096);
+        if (ultra_mode) {
+            PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
+        } else {
+            std::vector<uint8_t> empty_mm;
+            ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
         }
+        rc_qual.finish();
+        qual_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        qual_out = std::move(rc_qual.out);
+    };
+
+    if (use_ref && !canonical_hdr) {
+        encode_hdr_fn();
+    }
+
+    auto encode_hdr_qual_fn = [&]() {
+        if (!(use_ref && !canonical_hdr)) encode_hdr_fn();
+        encode_qual_fn();
     };
 
     std::future<void> hq_fut;
@@ -216,7 +231,8 @@ static std::vector<uint8_t> compress_block(
         auto t0 = std::chrono::steady_clock::now();
         if (use_ref) {
             RangeEncoder rc_dna(blk.total_bases / 4 + 4096);
-            RefPanGraphCodec::encode_block(rc_dna, active_data, blk, *ref_graph, base_idx);
+            const uint8_t* mate_ptr = is_mate_r2.empty() ? nullptr : is_mate_r2.data();
+            RefPanGraphCodec::encode_block(rc_dna, active_data, blk, *ref_graph, base_idx, mate_ptr);
             rc_dna.finish();
             dna_out = std::move(rc_dna.out);
         } else {
@@ -389,17 +405,21 @@ static bool decompress_block(
     DecodedHeaders dh;
     std::atomic<uint32_t> dna_reads_done{0};
 
-    auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* done_ptr) {
+    std::vector<uint8_t> is_mate_r2;
+    auto decode_hdr_fn = [&]() {
         if (!canonical_hdr) {
             dh.hdr_buf.reserve(static_cast<size_t>(num_reads) * 48);
             dh.hdr_off.reserve(static_cast<size_t>(num_reads) + 1);
             dh.plus_buf.reserve(static_cast<size_t>(num_reads) * 4);
             dh.plus_off.reserve(static_cast<size_t>(num_reads) + 1);
+            is_mate_r2.assign(num_reads, 0);
             RangeDecoder rc_hdr(hdr_ptr, hdr_sz);
             HeaderCodecState hstate;
             for (uint32_t i = 0; i < num_reads; ++i) {
                 dh.hdr_off.push_back(dh.hdr_buf.size());
-                hstate.decode_header(rc_hdr, dh.hdr_buf);
+                bool is_r2 = false;
+                hstate.decode_header(rc_hdr, dh.hdr_buf, &is_r2);
+                is_mate_r2[i] = is_r2 ? 1u : 0u;
                 uint64_t hs = dh.hdr_off.back();
                 uint32_t hl = static_cast<uint32_t>(dh.hdr_buf.size() - hs);
 
@@ -409,6 +429,14 @@ static bool decompress_block(
             dh.hdr_off.push_back(dh.hdr_buf.size());
             dh.plus_off.push_back(dh.plus_buf.size());
         }
+    };
+
+    if (use_ref && !canonical_hdr) {
+        decode_hdr_fn();
+    }
+
+    auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* done_ptr) {
+        if (!(use_ref && !canonical_hdr)) decode_hdr_fn();
         {
             RangeDecoder rc_qual(qual_ptr, qual_sz);
             if (ultra_mode) {
@@ -424,7 +452,8 @@ static bool decompress_block(
     auto decode_dna_fn = [&](std::atomic<uint32_t>* done_ptr) {
         if (use_ref) {
             RangeDecoder rc_dna(dna_ptr, dna_sz);
-            RefPanGraphCodec::decode_block(rc_dna, lengths, *ref_graph, seqs, done_ptr);
+            const uint8_t* mate_ptr = is_mate_r2.empty() ? nullptr : is_mate_r2.data();
+            RefPanGraphCodec::decode_block(rc_dna, lengths, *ref_graph, seqs, done_ptr, mate_ptr);
         } else {
             if (!ws.dcodec.decode_block_streams(dna_ptr, dna_sz, lengths, total_bases, dna_flags, seqs, mismatch_flags, done_ptr)) {
                 dna_ok = false;

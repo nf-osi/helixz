@@ -515,25 +515,32 @@ struct RefPanGraphCodec {
         const uint8_t* raw_buf,
         const FastqBlock& blk,
         const std::string& ref_graph,
-        const BaseRefIndex* base_idx = nullptr)
+        const BaseRefIndex* base_idx = nullptr,
+        const uint8_t* is_mate_r2 = nullptr)
     {
         LiveGraph g;
         if (base_idx) g.init_from_base(base_idx);
         else          g.init(ref_graph, true);
 
         BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
+        BitModel bm_pe_opp_strand, bm_pe_near_pos;
         BitModel bm_match[4][8];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
         std::vector<Model4> m_unmapped(65536);
         BitTreeModel<8> bt_raw;
-        CleanIntCoder delta_coder, pos_delta_coder;
+        CleanIntCoder delta_coder, pos_delta_coder, pe_ins_coder;
 
         int64_t prev_mapped_pos = 0;
+        bool prev_was_mapped = false;
+        bool prev_rc = false;
+        int64_t ema_ins = 300;
+        bool has_ins = false;
         std::vector<uint8_t> nov;
 
-        for (const auto& rec : blk.records) {
+        for (size_t ri = 0; ri < blk.records.size(); ++ri) {
+            const auto& rec = blk.records[ri];
             const uint8_t* s = raw_buf + rec.seq.off;
             uint32_t L = rec.seq.len;
 
@@ -555,25 +562,49 @@ struct RefPanGraphCodec {
                     }
                 }
                 g.append_novel(nov.data(), L, true);
+                prev_was_mapped = false;
                 continue;
             }
 
-            bm_strand.encode(rc, anc.rc ? 1 : 0, 5);
-
-            // Near-prev-pos delta coding (automatic massive boost on coordinate-sorted / PE / optical-dup FASTQ!)
-            int64_t dp = anc.ref_pos - prev_mapped_pos;
-            bool is_near = (std::abs(dp) < 8192);
-            bm_near_pos.encode(rc, is_near ? 1 : 0, 5);
-            if (is_near) {
-                uint64_t zz = (dp >= 0) ? (static_cast<uint64_t>(dp) << 1) : ((static_cast<uint64_t>(-dp) << 1) - 1);
-                pos_delta_coder.encode_int(rc, zz);
+            bool is_pe = (is_mate_r2 != nullptr && is_mate_r2[ri] != 0 && prev_was_mapped);
+            if (is_pe) {
+                bool opp = (anc.rc != prev_rc);
+                bm_pe_opp_strand.encode(rc, opp ? 1 : 0, 5);
+                int64_t ins = prev_rc ? (prev_mapped_pos - anc.ref_pos) : (anc.ref_pos - prev_mapped_pos);
+                int64_t d_ins = ins - ema_ins;
+                bool is_pe_near = (std::abs(d_ins) < 8192);
+                bm_pe_near_pos.encode(rc, is_pe_near ? 1 : 0, 5);
+                if (is_pe_near) {
+                    uint64_t zz = (d_ins >= 0) ? (static_cast<uint64_t>(d_ins) << 1) : ((static_cast<uint64_t>(-d_ins) << 1) - 1);
+                    pe_ins_coder.encode_int(rc, zz);
+                    ema_ins = has_ins ? (ema_ins + ((ins - ema_ins) >> 4)) : ins;
+                    has_ins = true;
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = static_cast<uint64_t>(anc.ref_pos);
+                    for (int b = pbits - 1; b >= 0; --b) rc.encode_bit(2048, (u >> b) & 1);
+                }
             } else {
-                int pbits = 1;
-                while ((1ULL << pbits) < g.seq.size()) ++pbits;
-                uint64_t u = static_cast<uint64_t>(anc.ref_pos);
-                for (int b = pbits - 1; b >= 0; --b) rc.encode_bit(2048, (u >> b) & 1);
+                bm_strand.encode(rc, anc.rc ? 1 : 0, 5);
+
+                // Near-prev-pos delta coding (automatic massive boost on coordinate-sorted / PE / optical-dup FASTQ!)
+                int64_t dp = anc.ref_pos - prev_mapped_pos;
+                bool is_near = (std::abs(dp) < 8192);
+                bm_near_pos.encode(rc, is_near ? 1 : 0, 5);
+                if (is_near) {
+                    uint64_t zz = (dp >= 0) ? (static_cast<uint64_t>(dp) << 1) : ((static_cast<uint64_t>(-dp) << 1) - 1);
+                    pos_delta_coder.encode_int(rc, zz);
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = static_cast<uint64_t>(anc.ref_pos);
+                    for (int b = pbits - 1; b >= 0; --b) rc.encode_bit(2048, (u >> b) & 1);
+                }
             }
             prev_mapped_pos = anc.ref_pos;
+            prev_rc = anc.rc;
+            prev_was_mapped = true;
 
             int64_t rpos = anc.ref_pos;
             int step = anc.rc ? -1 : 1;
@@ -684,7 +715,8 @@ struct RefPanGraphCodec {
         const std::vector<uint32_t>& lengths,
         const std::string& ref_graph,
         std::vector<uint8_t>& dna_out,
-        std::atomic<uint32_t>* ready_reads = nullptr)
+        std::atomic<uint32_t>* ready_reads = nullptr,
+        const uint8_t* is_mate_r2 = nullptr)
     {
         uint64_t total_bases = 0;
         for (uint32_t l : lengths) total_bases += l;
@@ -694,15 +726,20 @@ struct RefPanGraphCodec {
         g.init(ref_graph, false); // ZERO hash table on decoder!
 
         BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
+        BitModel bm_pe_opp_strand, bm_pe_near_pos;
         BitModel bm_match[4][8];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
         std::vector<Model4> m_unmapped(65536);
         BitTreeModel<8> bt_raw;
-        CleanIntCoder delta_coder, pos_delta_coder;
+        CleanIntCoder delta_coder, pos_delta_coder, pe_ins_coder;
 
         int64_t prev_mapped_pos = 0;
+        bool prev_was_mapped = false;
+        bool prev_rc = false;
+        int64_t ema_ins = 300;
+        bool has_ins = false;
         uint64_t base_off = 0;
         std::vector<uint8_t> nov;
 
@@ -725,24 +762,48 @@ struct RefPanGraphCodec {
                 }
                 g.append_novel(nov.data(), L, false);
                 base_off += L;
+                prev_was_mapped = false;
                 if (ready_reads) ready_reads->store(static_cast<uint32_t>(ri + 1), std::memory_order_release);
                 continue;
             }
 
-            bool st_rc = bm_strand.decode(rd, 5) != 0;
+            bool st_rc = false;
             int64_t start_pos = 0;
-            if (bm_near_pos.decode(rd, 5)) {
-                uint64_t zz = pos_delta_coder.decode_int(rd);
-                int64_t dp = (zz & 1) ? -static_cast<int64_t>((zz + 1) >> 1) : static_cast<int64_t>(zz >> 1);
-                start_pos = prev_mapped_pos + dp;
+            bool is_pe = (is_mate_r2 != nullptr && is_mate_r2[ri] != 0 && prev_was_mapped);
+            if (is_pe) {
+                bool opp = bm_pe_opp_strand.decode(rd, 5) != 0;
+                st_rc = opp ? (!prev_rc) : prev_rc;
+                if (bm_pe_near_pos.decode(rd, 5)) {
+                    uint64_t zz = pe_ins_coder.decode_int(rd);
+                    int64_t d_ins = (zz & 1) ? -static_cast<int64_t>((zz + 1) >> 1) : static_cast<int64_t>(zz >> 1);
+                    int64_t ins = ema_ins + d_ins;
+                    start_pos = prev_rc ? (prev_mapped_pos - ins) : (prev_mapped_pos + ins);
+                    ema_ins = has_ins ? (ema_ins + ((ins - ema_ins) >> 4)) : ins;
+                    has_ins = true;
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = 0;
+                    for (int b = pbits - 1; b >= 0; --b) u = (u << 1) | rd.decode_bit(2048);
+                    start_pos = static_cast<int64_t>(u);
+                }
             } else {
-                int pbits = 1;
-                while ((1ULL << pbits) < g.seq.size()) ++pbits;
-                uint64_t u = 0;
-                for (int b = pbits - 1; b >= 0; --b) u = (u << 1) | rd.decode_bit(2048);
-                start_pos = static_cast<int64_t>(u);
+                st_rc = bm_strand.decode(rd, 5) != 0;
+                if (bm_near_pos.decode(rd, 5)) {
+                    uint64_t zz = pos_delta_coder.decode_int(rd);
+                    int64_t dp = (zz & 1) ? -static_cast<int64_t>((zz + 1) >> 1) : static_cast<int64_t>(zz >> 1);
+                    start_pos = prev_mapped_pos + dp;
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = 0;
+                    for (int b = pbits - 1; b >= 0; --b) u = (u << 1) | rd.decode_bit(2048);
+                    start_pos = static_cast<int64_t>(u);
+                }
             }
             prev_mapped_pos = start_pos;
+            prev_rc = st_rc;
+            prev_was_mapped = true;
 
             int64_t rpos = start_pos;
             int step = st_rc ? -1 : 1;
