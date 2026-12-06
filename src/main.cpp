@@ -176,15 +176,14 @@ static std::vector<uint8_t> compress_block(
     uint64_t avg_len = blk.records.empty() ? 0 : (blk.total_bases / blk.records.size());
     bool qual_first = false;
     if (use_ref && !ultra_mode && avg_len <= 300 && blk.total_bases > 0) {
-        bool qseen[256]{};
-        int qcnt = 0;
+        uint8_t qseen[256]{};
         for (const auto& rec : blk.records) {
             const uint8_t* qp = active_data + rec.qual.off;
             uint32_t n = rec.qual.len;
-            for (uint32_t i = 0; i < n; ++i) {
-                if (!qseen[qp[i]]) { qseen[qp[i]] = true; ++qcnt; }
-            }
+            for (uint32_t i = 0; i < n; ++i) qseen[qp[i]] = 1;
         }
+        int qcnt = 0;
+        for (int i = 0; i < 256; ++i) qcnt += qseen[i];
         qual_first = (qcnt > 1 && qcnt <= 64);
     }
 
@@ -224,18 +223,19 @@ static std::vector<uint8_t> compress_block(
         qual_out = std::move(rc_qual.out);
     };
 
-    if (use_ref && !canonical_hdr) {
-        encode_hdr_fn();
-    }
-
-    auto encode_hdr_qual_fn = [&]() {
-        if (!(use_ref && !canonical_hdr)) encode_hdr_fn();
-        encode_qual_fn();
-    };
-
     std::future<void> hq_fut;
     if (threads >= 2) {
-        hq_fut = std::async(std::launch::async, encode_hdr_qual_fn);
+        if (use_ref) {
+            hq_fut = std::async(std::launch::async, encode_qual_fn);
+            encode_hdr_fn();
+        } else {
+            hq_fut = std::async(std::launch::async, [&]() {
+                encode_hdr_fn();
+                encode_qual_fn();
+            });
+        }
+    } else if (use_ref) {
+        encode_hdr_fn();
     }
 
     // 2. DNA stream on main thread (Reference/Pangenome Graph or Reference-Free)
@@ -259,7 +259,8 @@ static std::vector<uint8_t> compress_block(
     if (threads >= 2) {
         hq_fut.get();
     } else {
-        encode_hdr_qual_fn();
+        if (!use_ref) encode_hdr_fn();
+        encode_qual_fn();
     }
     stats.hdr_ms = hdr_ms_local;
     stats.qual_ms = qual_ms_local;
@@ -451,23 +452,16 @@ static bool decompress_block(
         }
     };
 
-    if (use_ref && !canonical_hdr) {
-        decode_hdr_fn();
-    }
-
-    auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* dna_done_ptr, std::atomic<uint32_t>* qual_done_ptr) {
-        if (!(use_ref && !canonical_hdr)) decode_hdr_fn();
-        {
-            RangeDecoder rc_qual(qual_ptr, qual_sz);
-            if (ultra_mode) {
-                PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, dna_done_ptr);
-            } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals,
-                                       qual_first ? nullptr : dna_done_ptr,
-                                       qual_first,
-                                       qual_first ? qual_done_ptr : nullptr);
-            }
+    auto decode_qual_fn = [&](const std::atomic<uint32_t>* dna_done_ptr, std::atomic<uint32_t>* qual_done_ptr) {
+        RangeDecoder rc_qual(qual_ptr, qual_sz);
+        if (ultra_mode) {
+            PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, dna_done_ptr);
+        } else {
+            std::vector<uint8_t> empty_mm;
+            ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals,
+                                   qual_first ? nullptr : dna_done_ptr,
+                                   qual_first,
+                                   qual_first ? qual_done_ptr : nullptr);
         }
     };
 
@@ -490,18 +484,33 @@ static bool decompress_block(
     };
 
     if (threads >= 2) {
-        auto hq_fut = std::async(std::launch::async, decode_hdr_qual_fn,
-                                 qual_first ? nullptr : &dna_reads_done,
-                                 qual_first ? &qual_reads_done : nullptr);
-        decode_dna_fn(qual_first ? nullptr : &dna_reads_done,
-                      qual_first ? &qual_reads_done : nullptr);
-        hq_fut.get();
+        if (use_ref && qual_first) {
+            auto q_fut = std::async(std::launch::async, decode_qual_fn, nullptr, &qual_reads_done);
+            decode_hdr_fn();
+            decode_dna_fn(nullptr, &qual_reads_done);
+            q_fut.get();
+        } else if (use_ref) {
+            decode_hdr_fn();
+            auto q_fut = std::async(std::launch::async, decode_qual_fn, &dna_reads_done, nullptr);
+            decode_dna_fn(&dna_reads_done, nullptr);
+            q_fut.get();
+        } else {
+            auto hq_fut = std::async(std::launch::async, [&]() {
+                decode_hdr_fn();
+                decode_qual_fn(&dna_reads_done, nullptr);
+            });
+            decode_dna_fn(&dna_reads_done, nullptr);
+            hq_fut.get();
+        }
     } else if (qual_first) {
-        decode_hdr_qual_fn(nullptr, nullptr);
+        decode_hdr_fn();
+        decode_qual_fn(nullptr, nullptr);
         decode_dna_fn(nullptr, nullptr);
     } else {
+        if (use_ref) decode_hdr_fn();
         decode_dna_fn(nullptr, nullptr);
-        decode_hdr_qual_fn(nullptr, nullptr);
+        if (!use_ref) decode_hdr_fn();
+        decode_qual_fn(nullptr, nullptr);
     }
     if (!dna_ok) return false;
 
@@ -771,11 +780,11 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Build read-only base reference k-mer index ONCE and share across all blocks & threads
+        // Lazily build read-only base reference k-mer index ONCE (overlapped with async quality encoding!)
         RefPanGraphCodec::BaseRefIndex base_ref_idx;
         const RefPanGraphCodec::BaseRefIndex* base_idx_ptr = nullptr;
         if (ref_ptr != nullptr && !ref_ptr->empty()) {
-            base_ref_idx.build(*ref_ptr);
+            base_ref_idx.bind(*ref_ptr);
             base_idx_ptr = &base_ref_idx;
         }
 
