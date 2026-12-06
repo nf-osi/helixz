@@ -112,22 +112,33 @@ struct FastCDFPool {
         for (int i = nsym + 1; i < stride; ++i) cdf[i] = cur_sum;
     }
 
-    inline void update_cdf_only(uint16_t* cdf, int sym) {
+    template <int FIX_STRIDE>
+    inline void update_cdf_only_s(uint16_t* cdf, int sym) {
+        const int st = (FIX_STRIDE > 0) ? FIX_STRIDE : stride;
 #ifdef __AVX2__
         __m256i vstep = _mm256_set1_epi16(static_cast<short>(step));
         int start = sym + 1;
-        int vec_idx = start & ~15;
-        int rem = start & 15;
-        if (rem != 0) {
-            __m256i mask = _mm256_load_si256(reinterpret_cast<const __m256i*>(CDF_ADD_MASK[rem]));
-            __m256i delta = _mm256_and_si256(mask, vstep);
-            __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + vec_idx));
-            _mm256_store_si256(reinterpret_cast<__m256i*>(cdf + vec_idx), _mm256_add_epi16(v, delta));
-            vec_idx += 16;
-        }
-        for (int i = vec_idx; i < stride; i += 16) {
-            __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + i));
-            _mm256_store_si256(reinterpret_cast<__m256i*>(cdf + i), _mm256_add_epi16(v, vstep));
+        if constexpr (FIX_STRIDE == 16) {
+            if (start < 16) {
+                __m256i mask = _mm256_load_si256(reinterpret_cast<const __m256i*>(CDF_ADD_MASK[start]));
+                __m256i delta = _mm256_and_si256(mask, vstep);
+                __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(cdf), _mm256_add_epi16(v, delta));
+            }
+        } else {
+            int vec_idx = start & ~15;
+            int rem = start & 15;
+            if (rem != 0) {
+                __m256i mask = _mm256_load_si256(reinterpret_cast<const __m256i*>(CDF_ADD_MASK[rem]));
+                __m256i delta = _mm256_and_si256(mask, vstep);
+                __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + vec_idx));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(cdf + vec_idx), _mm256_add_epi16(v, delta));
+                vec_idx += 16;
+            }
+            for (int i = vec_idx; i < st; i += 16) {
+                __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + i));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(cdf + i), _mm256_add_epi16(v, vstep));
+            }
         }
 #else
         for (int i = sym + 1; i <= nsym; ++i) cdf[i] += step;
@@ -137,13 +148,19 @@ struct FastCDFPool {
         }
     }
 
+    inline void update_cdf_only(uint16_t* cdf, int sym) {
+        update_cdf_only_s<0>(cdf, sym);
+    }
+
     inline void update_ptr(uint16_t* cdf, uint32_t ctx, int sym) {
         if (!obs.empty() && obs[ctx] < 65535) ++obs[ctx];
         update_cdf_only(cdf, sym);
     }
 
     // Fused 3-table AVX2 update (for Long-Read ONT/PacBio models A, B, C sharing identical step/stride!)
-    inline void update_three(uint16_t* pA, uint16_t* pB, uint16_t* pC, int sym) {
+    template <int FIX_STRIDE = 0>
+    inline void update_three_s(uint16_t* pA, uint16_t* pB, uint16_t* pC, int sym) {
+        const int st = (FIX_STRIDE > 0) ? FIX_STRIDE : stride;
 #ifdef __AVX2__
         __m256i vstep = _mm256_set1_epi16(static_cast<short>(step));
         int start = sym + 1;
@@ -156,7 +173,7 @@ struct FastCDFPool {
             _mm256_store_si256(reinterpret_cast<__m256i*>(pC + vec_idx), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pC + vec_idx)), delta));
             vec_idx += 16;
         }
-        for (int i = vec_idx; i < stride; i += 16) {
+        for (int i = vec_idx; i < st; i += 16) {
             _mm256_store_si256(reinterpret_cast<__m256i*>(pA + i), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pA + i)), vstep));
             _mm256_store_si256(reinterpret_cast<__m256i*>(pB + i), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pB + i)), vstep));
             _mm256_store_si256(reinterpret_cast<__m256i*>(pC + i), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pC + i)), vstep));
@@ -169,6 +186,10 @@ struct FastCDFPool {
         if (__builtin_expect(pC[nsym] >= max_total, 0)) rescale(pC);
     }
 
+    inline void update_three(uint16_t* pA, uint16_t* pB, uint16_t* pC, int sym) {
+        update_three_s<0>(pA, pB, pC, sym);
+    }
+
     inline void encode_ptr(RangeEncoder& rc, uint16_t* cdf, uint32_t ctx, int sym) {
         uint32_t total = cdf[nsym];
         uint32_t lo = cdf[sym];
@@ -177,15 +198,22 @@ struct FastCDFPool {
         update_ptr(cdf, ctx, sym);
     }
 
-    inline void encode_cdf_only(RangeEncoder& rc, uint16_t* cdf, int sym) {
+    template <int FIX_STRIDE = 0>
+    inline void encode_cdf_only_s(RangeEncoder& rc, uint16_t* cdf, int sym) {
         uint32_t total = cdf[nsym];
         uint32_t lo = cdf[sym];
         uint32_t freq = cdf[sym + 1] - lo;
         rc.encode_freq(lo, freq, total);
-        update_cdf_only(cdf, sym);
+        update_cdf_only_s<FIX_STRIDE>(cdf, sym);
     }
 
-    inline int decode_cdf_hint(RangeDecoder& rc, const uint16_t* cdf, int hint) const {
+    inline void encode_cdf_only(RangeEncoder& rc, uint16_t* cdf, int sym) {
+        encode_cdf_only_s<0>(rc, cdf, sym);
+    }
+
+    template <int FIX_STRIDE = 0>
+    inline int decode_cdf_hint_s(RangeDecoder& rc, const uint16_t* cdf, int hint) const {
+        const int st = (FIX_STRIDE > 0) ? FIX_STRIDE : stride;
         uint32_t total = cdf[nsym];
         uint32_t r = rc.scale_range(total);
         uint32_t h_lo = cdf[hint];
@@ -199,32 +227,39 @@ struct FastCDFPool {
             rc.normalize();
             return hint;
         }
-        uint32_t target = rc.get_freq_scaled(total);
         int sym = 0;
 #ifdef __AVX2__
+        uint32_t target = rc.get_freq_scaled(total);
         __m256i vtarget = _mm256_set1_epi16(static_cast<short>(target));
-        if (code < lo_b) {
-            for (int i = (hint - 1) & ~15; i >= 0; i -= 16) {
-                __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + i));
-                uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(v, vtarget)));
-                if (__builtin_expect(mask != 0xFFFFFFFFu, 1)) {
-                    sym = i + 15 - (__builtin_popcount(mask) >> 1);
-                    break;
-                }
-            }
+        if constexpr (FIX_STRIDE == 16) {
+            __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf));
+            uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(v, vtarget)));
+            sym = mask ? ((__builtin_ctz(mask) >> 1) - 1) : (nsym - 1);
         } else {
-            for (int i = (hint + 1) & ~15; i < stride; i += 16) {
-                __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + i));
-                uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(v, vtarget)));
-                if (__builtin_expect(mask != 0, 1)) {
-                    sym = i + (__builtin_ctz(mask) >> 1) - 1;
-                    break;
+            if (code < lo_b) {
+                for (int i = (hint - 1) & ~15; i >= 0; i -= 16) {
+                    __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + i));
+                    uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(v, vtarget)));
+                    if (__builtin_expect(mask != 0xFFFFFFFFu, 1)) {
+                        sym = i + 15 - (__builtin_popcount(mask) >> 1);
+                        break;
+                    }
+                }
+            } else {
+                for (int i = (hint + 1) & ~15; i < st; i += 16) {
+                    __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(cdf + i));
+                    uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(v, vtarget)));
+                    if (__builtin_expect(mask != 0, 1)) {
+                        sym = i + (__builtin_ctz(mask) >> 1) - 1;
+                        break;
+                    }
                 }
             }
         }
         if (sym >= nsym) sym = nsym - 1;
         if (sym < 0) sym = 0;
 #else
+        uint32_t target = rc.get_freq_scaled(total);
         int lo = (code < lo_b) ? 0 : (hint + 1);
         int hi = (code < lo_b) ? hint : nsym;
         while (lo + 1 < hi) {
@@ -238,6 +273,10 @@ struct FastCDFPool {
         uint32_t freq = cdf[sym + 1] - clo;
         rc.update_freq(clo, freq);
         return sym;
+    }
+
+    inline int decode_cdf_hint(RangeDecoder& rc, const uint16_t* cdf, int hint) const {
+        return decode_cdf_hint_s<0>(rc, cdf, hint);
     }
 
     inline int decode_cdf_impl(RangeDecoder& rc, const uint16_t* cdf) const {
@@ -289,10 +328,15 @@ struct FastCDFPool {
         return sym;
     }
 
-    inline int decode_cdf_only_hint(RangeDecoder& rc, uint16_t* cdf, int hint) {
-        int sym = decode_cdf_hint(rc, cdf, hint);
-        update_cdf_only(cdf, sym);
+    template <int FIX_STRIDE = 0>
+    inline int decode_cdf_only_hint_s(RangeDecoder& rc, uint16_t* cdf, int hint) {
+        int sym = decode_cdf_hint_s<FIX_STRIDE>(rc, cdf, hint);
+        update_cdf_only_s<FIX_STRIDE>(cdf, sym);
         return sym;
+    }
+
+    inline int decode_cdf_only_hint(RangeDecoder& rc, uint16_t* cdf, int hint) {
+        return decode_cdf_only_hint_s<0>(rc, cdf, hint);
     }
 
     static inline void encode_mix3(
@@ -640,7 +684,7 @@ struct QualCodec {
         out_ctxC = static_cast<uint32_t>(q1 * subC + dctx_p);
     }
 
-    template <int SUB_MODE>
+    template <int SUB_MODE, int FIX_STRIDE = 0>
     void encode_short_impl(
         RangeEncoder& rc, const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
@@ -667,12 +711,12 @@ struct QualCodec {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
-                    cdf_N.encode_cdf_only(rc, ncdf, q);
+                    cdf_N.encode_cdf_only_s<FIX_STRIDE>(rc, ncdf, q);
                 } else if (use_q2_lock && __builtin_expect(q1 == 0 && q2 == 0, 0)) {
                     uint32_t q2ctx = ((p >= half_len) ? 2u : 0u) | ((run_len >= 4) ? 1u : 0u);
                     uint16_t* q2cdf = cdf_Q2.ptr_of(q2ctx);
                     if (__builtin_expect(q2cdf[q_alpha] == 0, 0)) q2cdf = cdf_Q2.init_laplace(q2ctx, 0);
-                    cdf_Q2.encode_cdf_only(rc, q2cdf, q);
+                    cdf_Q2.encode_cdf_only_s<FIX_STRIDE>(rc, q2cdf, q);
                 } else {
                     uint32_t cctx, fctx;
                     compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, cctx, fctx);
@@ -682,7 +726,7 @@ struct QualCodec {
                         if (__builtin_expect(fcdf[q_alpha] == 0, 0)) {
                             fcdf = cdf_A.init_from_prior(fctx, cdf_o1.ptr_of(cctx), 96);
                         }
-                        cdf_A.encode_cdf_only(rc, fcdf, q);
+                        cdf_A.encode_cdf_only_s<FIX_STRIDE>(rc, fcdf, q);
                         if (__builtin_expect(cobs < 256, 0)) {
                             cdf_o1.update_ptr(cdf_o1.ptr_of(cctx), cctx, q);
                         }
@@ -701,13 +745,12 @@ struct QualCodec {
         }
     }
 
-    template <bool IS_HIFI>
+    template <bool IS_HIFI, int FIX_STRIDE = 0>
     void encode_long_impl(
         RangeEncoder& rc, const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
         const uint8_t* char_to_id, int q_alpha, int mode_id)
     {
-        constexpr int subC = IS_HIFI ? 64 : 68;
         const int eq_t1 = q_alpha * 4;
         const int eq_t2 = q_alpha * 8;
         const int eq_t3 = q_alpha * 12;
@@ -738,24 +781,29 @@ struct QualCodec {
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
             int ewma_q = (rclass * 2 + 1) * q_alpha;
+            uint32_t cctx = 0, ctxA = 0, ctxB = 0, ctxC = 0;
+            compute_long_ctx<IS_HIFI>(q1, q2, q3, mode_id, 0, ewma_q, rclass, 0, rlen, dctx_ptr[0],
+                                      eq_t1, eq_t2, eq_t3, cctx, ctxA, ctxB, ctxC);
 
             for (uint32_t p = 0; p < rlen; ++p) {
                 int q = char_to_id[qual[p]];
-                // Single targeted prefetch of next base's random-access C-table
+                uint32_t next_run = (q == q1) ? (run_len + 1) : 0;
+                int next_ewma = ewma_q + (((q * 16) - ewma_q) >> 4);
+                uint32_t ncctx = 0, nctxA = 0, nctxB = 0, nctxC = 0;
                 if (__builtin_expect(p + 1 < rlen, 1)) {
-                    uint32_t next_ctxC = static_cast<uint32_t>(q * subC + dctx_ptr[p + 1]);
-                    __builtin_prefetch(cdf_C.ptr_of(next_ctxC), 1, 1);
+                    compute_long_ctx<IS_HIFI>(q, q1, q2, mode_id, next_run, next_ewma, rclass, p + 1, rlen, dctx_ptr[p + 1],
+                                              eq_t1, eq_t2, eq_t3, ncctx, nctxA, nctxB, nctxC);
+                    __builtin_prefetch(cdf_A.ptr_of(nctxA), 1, 1);
+                    __builtin_prefetch(cdf_B.ptr_of(nctxB), 1, 1);
+                    __builtin_prefetch(cdf_C.ptr_of(nctxC), 1, 1);
                 }
 
                 if (__builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
-                    cdf_N.encode_cdf_only(rc, ncdf, q);
+                    cdf_N.encode_cdf_only_s<FIX_STRIDE>(rc, ncdf, q);
                 } else {
-                    uint32_t cctx, ctxA, ctxB, ctxC;
-                    compute_long_ctx<IS_HIFI>(q1, q2, q3, mode_id, run_len, ewma_q, rclass, p, rlen, dctx_ptr[p],
-                                              eq_t1, eq_t2, eq_t3, cctx, ctxA, ctxB, ctxC);
                     uint16_t cobs = cdf_o1.obs[cctx];
                     if (__builtin_expect(cobs < 20, 0)) {
                         uint16_t* ccdf = (cobs != 0) ? cdf_o1.ptr_of(cctx) : cdf_o1.init_laplace(cctx, q1);
@@ -782,7 +830,7 @@ struct QualCodec {
                         lpB += (log2_q8[prB] - lpB) >> 6;
                         lpC += (log2_q8[prC] - lpC) >> 6;
 
-                        cdf_A.update_three(pA, pB, pC, q);
+                        cdf_A.update_three_s<FIX_STRIDE>(pA, pB, pC, q);
                         if (__builtin_expect(cobs < 256, 0)) cdf_o1.update_ptr(cdf_o1.ptr_of(cctx), cctx, q);
 
                         if (__builtin_expect((++step_ctr & 63u) == 0, 0)) {
@@ -791,10 +839,10 @@ struct QualCodec {
                     }
                 }
 
-                if (q == q1) ++run_len;
-                else run_len = 0;
-                ewma_q += ((q * 16) - ewma_q) >> 4;
+                run_len = next_run;
+                ewma_q = next_ewma;
                 q3 = q2; q2 = q1; q1 = q;
+                cctx = ncctx; ctxA = nctxA; ctxB = nctxB; ctxC = nctxC;
             }
         }
     }
@@ -852,9 +900,15 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
-            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
-            else                     encode_short_impl<2>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
+            if (sub_cnt == 512) {
+                encode_short_impl<0, 16>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
+            } else if (sub_cnt == 256) {
+                if (cdf_A.stride == 48)      encode_short_impl<1, 48>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
+                else if (cdf_A.stride == 64) encode_short_impl<1, 64>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
+                else                         encode_short_impl<1, 0>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
+            } else {
+                encode_short_impl<2, 0>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock, ignore_seq);
+            }
             return;
         }
 
@@ -872,8 +926,13 @@ struct QualCodec {
         cdf_B.init(q_alpha, static_cast<uint32_t>(q_alpha * subB), stepF, maxT, false);
         cdf_C.init(q_alpha, static_cast<uint32_t>(q_alpha * subC), stepF, maxT, false);
 
-        if (is_hifi) encode_long_impl<true>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-        else         encode_long_impl<false>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+        if (is_hifi) {
+            if (cdf_A.stride == 96) encode_long_impl<true, 96>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+            else                    encode_long_impl<true, 0>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+        } else {
+            if (cdf_A.stride == 64) encode_long_impl<false, 64>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+            else                    encode_long_impl<false, 0>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+        }
     }
 
     static inline void wait_for_read(const std::atomic<uint32_t>* done_ptr, uint32_t ri) {
@@ -890,7 +949,7 @@ struct QualCodec {
         }
     }
 
-    template <int SUB_MODE>
+    template <int SUB_MODE, int FIX_STRIDE = 0>
     void decode_short_impl(
         RangeDecoder& rc, const std::vector<uint32_t>& lengths,
         const std::vector<uint8_t>& seqs, const uint8_t* alpha_ptr,
@@ -928,12 +987,12 @@ struct QualCodec {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
-                    q = cdf_N.decode_cdf_only_hint(rc, ncdf, 0);
+                    q = cdf_N.decode_cdf_only_hint_s<FIX_STRIDE>(rc, ncdf, 0);
                 } else if (use_q2_lock && __builtin_expect(q1 == 0 && q2 == 0, 0)) {
                     uint32_t q2ctx = ((p >= half_len) ? 2u : 0u) | ((run_len >= 4) ? 1u : 0u);
                     uint16_t* q2cdf = cdf_Q2.ptr_of(q2ctx);
                     if (__builtin_expect(q2cdf[q_alpha] == 0, 0)) q2cdf = cdf_Q2.init_laplace(q2ctx, 0);
-                    q = cdf_Q2.decode_cdf_only_hint(rc, q2cdf, 0);
+                    q = cdf_Q2.decode_cdf_only_hint_s<FIX_STRIDE>(rc, q2cdf, 0);
                 } else {
                     uint32_t cctx, fctx;
                     compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, cctx, fctx);
@@ -943,7 +1002,7 @@ struct QualCodec {
                         if (__builtin_expect(fcdf[q_alpha] == 0, 0)) {
                             fcdf = cdf_A.init_from_prior(fctx, cdf_o1.ptr_of(cctx), 96);
                         }
-                        q = cdf_A.decode_cdf_only_hint(rc, fcdf, q1);
+                        q = cdf_A.decode_cdf_only_hint_s<FIX_STRIDE>(rc, fcdf, q1);
                         if (__builtin_expect(cobs < 256, 0)) {
                             cdf_o1.update_ptr(cdf_o1.ptr_of(cctx), cctx, q);
                         }
@@ -967,16 +1026,15 @@ struct QualCodec {
         if (qual_reads_done) qual_reads_done->store(nreads, std::memory_order_release);
     }
 
-    template <bool IS_HIFI>
+    template <bool IS_HIFI, int FIX_STRIDE = 0>
     void decode_long_impl(
         RangeDecoder& rc, const std::vector<uint32_t>& lengths,
         const std::vector<uint8_t>& seqs, const uint8_t* alpha_ptr,
         int q_alpha, int mode_id, uint8_t* out_qptr,
         const std::atomic<uint32_t>* dna_reads_done)
     {
-        constexpr int subC = IS_HIFI ? 64 : 68;
         const uint32_t nreads = static_cast<uint32_t>(lengths.size());
-        const int stride = cdf_A.stride;
+        const int st = (FIX_STRIDE > 0) ? FIX_STRIDE : cdf_A.stride;
         const int eq_t1 = q_alpha * 4;
         const int eq_t2 = q_alpha * 8;
         const int eq_t3 = q_alpha * 12;
@@ -1003,56 +1061,45 @@ struct QualCodec {
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
             int ewma_q = (rclass * 2 + 1) * q_alpha;
+            uint32_t cctx = 0, ctxA = 0, ctxB = 0, ctxC = 0;
+            compute_long_ctx<IS_HIFI>(q1, q2, q3, mode_id, 0, ewma_q, rclass, 0, rlen, dctx_ptr[0],
+                                      eq_t1, eq_t2, eq_t3, cctx, ctxA, ctxB, ctxC);
 
             for (uint32_t p = 0; p < rlen; ++p, ++g_base) {
                 int q = 0;
+                uint16_t* pA = nullptr;
+                uint16_t* pB = nullptr;
+                uint16_t* pC = nullptr;
+                uint16_t tA = 0, tB = 0, tC = 0;
+                uint32_t cur_cctx = cctx;
+                uint16_t cur_cobs = 0;
+                bool do_mix_upd = false;
+
                 if (__builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
-                    q = cdf_N.decode_cdf_only_hint(rc, ncdf, 0);
+                    q = cdf_N.decode_cdf_only_hint_s<FIX_STRIDE>(rc, ncdf, 0);
                 } else {
-                    uint32_t cctx, ctxA, ctxB, ctxC;
-                    compute_long_ctx<IS_HIFI>(q1, q2, q3, mode_id, run_len, ewma_q, rclass, p, rlen, dctx_ptr[p],
-                                              eq_t1, eq_t2, eq_t3, cctx, ctxA, ctxB, ctxC);
-                    uint16_t cobs = cdf_o1.obs[cctx];
-                    if (__builtin_expect(cobs < 20, 0)) {
-                        uint16_t* ccdf = (cobs != 0) ? cdf_o1.ptr_of(cctx) : cdf_o1.init_laplace(cctx, q1);
+                    cur_cobs = cdf_o1.obs[cctx];
+                    if (__builtin_expect(cur_cobs < 20, 0)) {
+                        uint16_t* ccdf = (cur_cobs != 0) ? cdf_o1.ptr_of(cctx) : cdf_o1.init_laplace(cctx, q1);
                         q = cdf_o1.decode_ptr_hint(rc, ccdf, cctx, q1);
                     } else {
-                        uint16_t* pA = cdf_A.ptr_of(ctxA);
-                        uint16_t* pB = cdf_B.ptr_of(ctxB);
-                        uint16_t* pC = cdf_C.ptr_of(ctxC);
+                        pA = cdf_A.ptr_of(ctxA);
+                        pB = cdf_B.ptr_of(ctxB);
+                        pC = cdf_C.ptr_of(ctxC);
                         if (__builtin_expect(pA[q_alpha] == 0, 0)) pA = cdf_A.init_from_prior(ctxA, cdf_o1.ptr_of(cctx), 96);
                         if (__builtin_expect(pB[q_alpha] == 0, 0)) pB = cdf_B.init_from_prior(ctxB, cdf_o1.ptr_of(cctx), 96);
                         if (__builtin_expect(pC[q_alpha] == 0, 0)) pC = cdf_C.init_from_prior(ctxC, cdf_o1.ptr_of(cctx), 96);
 
-                        uint16_t tA = pA[q_alpha], tB = pB[q_alpha], tC = pC[q_alpha];
+                        tA = pA[q_alpha]; tB = pB[q_alpha]; tC = pC[q_alpha];
                         uint16_t wA = scale_lut[wmA][tA];
                         uint16_t wB = scale_lut[wmB][tB];
                         uint16_t wC = scale_lut[wmC][tC];
 
-                        q = FastCDFPool::decode_mix3_hint(rc, q_alpha, stride, pA, wA, pB, wB, pC, wC, q1);
-
-                        // Single targeted prefetch of next base's random-access C-table BEFORE log2 + update_three!
-                        if (__builtin_expect(p + 1 < rlen, 1)) {
-                            uint32_t next_ctxC = static_cast<uint32_t>(q * subC + dctx_ptr[p + 1]);
-                            __builtin_prefetch(cdf_C.ptr_of(next_ctxC), 1, 1);
-                        }
-
-                        uint32_t prA = std::min<uint32_t>(2048u, uint32_t(pA[q + 1] - pA[q]) * scale_lut[1][tA]);
-                        uint32_t prB = std::min<uint32_t>(2048u, uint32_t(pB[q + 1] - pB[q]) * scale_lut[1][tB]);
-                        uint32_t prC = std::min<uint32_t>(2048u, uint32_t(pC[q + 1] - pC[q]) * scale_lut[1][tC]);
-                        lpA += (log2_q8[prA] - lpA) >> 6;
-                        lpB += (log2_q8[prB] - lpB) >> 6;
-                        lpC += (log2_q8[prC] - lpC) >> 6;
-
-                        cdf_A.update_three(pA, pB, pC, q);
-                        if (__builtin_expect(cobs < 256, 0)) cdf_o1.update_ptr(cdf_o1.ptr_of(cctx), cctx, q);
-
-                        if (__builtin_expect((++step_ctr & 63u) == 0, 0)) {
-                            update_hedge_weights(lpA, lpB, lpC, wmA, wmB, wmC);
-                        }
+                        q = FastCDFPool::decode_mix3_hint(rc, q_alpha, st, pA, wA, pB, wB, pC, wC, q1);
+                        do_mix_upd = true;
                     }
                 }
 
@@ -1061,6 +1108,31 @@ struct QualCodec {
                 else run_len = 0;
                 ewma_q += ((q * 16) - ewma_q) >> 4;
                 q3 = q2; q2 = q1; q1 = q;
+
+                // Prefetch ALL 3 next-base tables BEFORE Hedge + update_three!
+                if (__builtin_expect(p + 1 < rlen, 1)) {
+                    compute_long_ctx<IS_HIFI>(q1, q2, q3, mode_id, run_len, ewma_q, rclass, p + 1, rlen, dctx_ptr[p + 1],
+                                              eq_t1, eq_t2, eq_t3, cctx, ctxA, ctxB, ctxC);
+                    __builtin_prefetch(cdf_A.ptr_of(ctxA), 1, 1);
+                    __builtin_prefetch(cdf_B.ptr_of(ctxB), 1, 1);
+                    __builtin_prefetch(cdf_C.ptr_of(ctxC), 1, 1);
+                }
+
+                if (__builtin_expect(do_mix_upd, 1)) {
+                    uint32_t prA = std::min<uint32_t>(2048u, uint32_t(pA[q + 1] - pA[q]) * scale_lut[1][tA]);
+                    uint32_t prB = std::min<uint32_t>(2048u, uint32_t(pB[q + 1] - pB[q]) * scale_lut[1][tB]);
+                    uint32_t prC = std::min<uint32_t>(2048u, uint32_t(pC[q + 1] - pC[q]) * scale_lut[1][tC]);
+                    lpA += (log2_q8[prA] - lpA) >> 6;
+                    lpB += (log2_q8[prB] - lpB) >> 6;
+                    lpC += (log2_q8[prC] - lpC) >> 6;
+
+                    cdf_A.update_three_s<FIX_STRIDE>(pA, pB, pC, q);
+                    if (__builtin_expect(cur_cobs < 256, 0)) cdf_o1.update_ptr(cdf_o1.ptr_of(cur_cctx), cur_cctx, q);
+
+                    if (__builtin_expect((++step_ctr & 63u) == 0, 0)) {
+                        update_hedge_weights(lpA, lpB, lpC, wmA, wmB, wmC);
+                    }
+                }
             }
         }
     }
@@ -1107,9 +1179,15 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
-            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
-            else                     decode_short_impl<2>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
+            if (sub_cnt == 512) {
+                decode_short_impl<0, 16>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
+            } else if (sub_cnt == 256) {
+                if (cdf_A.stride == 48)      decode_short_impl<1, 48>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
+                else if (cdf_A.stride == 64) decode_short_impl<1, 64>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
+                else                         decode_short_impl<1, 0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
+            } else {
+                decode_short_impl<2, 0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock, ignore_seq, qual_reads_done);
+            }
             return;
         }
 
@@ -1127,8 +1205,13 @@ struct QualCodec {
         cdf_B.init(q_alpha, static_cast<uint32_t>(q_alpha * subB), stepF, maxT, false);
         cdf_C.init(q_alpha, static_cast<uint32_t>(q_alpha * subC), stepF, maxT, false);
 
-        if (is_hifi) decode_long_impl<true>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-        else         decode_long_impl<false>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+        if (is_hifi) {
+            if (cdf_A.stride == 96) decode_long_impl<true, 96>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            else                    decode_long_impl<true, 0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+        } else {
+            if (cdf_A.stride == 64) decode_long_impl<false, 64>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            else                    decode_long_impl<false, 0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+        }
         if (qual_reads_done) qual_reads_done->store(static_cast<uint32_t>(lengths.size()), std::memory_order_release);
     }
 };
