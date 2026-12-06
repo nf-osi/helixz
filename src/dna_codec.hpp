@@ -564,7 +564,9 @@ struct DnaCodec {
         const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
         uint64_t total_bases,
-        uint32_t sample_mask)
+        uint32_t sample_mask,
+        uint8_t* out_mm = nullptr,
+        std::atomic<uint32_t>* reads_done_ptr = nullptr)
     {
         hist_buf.resize(total_bases + records.size() + 32);
         uint8_t* const hptr = hist_buf.data();
@@ -573,8 +575,12 @@ struct DnaCodec {
 
         std::vector<uint8_t> code_buf;
         constexpr uint32_t PF_DIST = 8;
+        uint64_t g_base_read = 0;
+        const uint32_t nreads = static_cast<uint32_t>(records.size());
+        const uint32_t pub_step = (nreads && total_bases / nreads >= 300) ? 4u : 64u;
 
-        for (const auto& rec : records) {
+        for (uint32_t ri = 0; ri < nreads; ++ri) {
+            const auto& rec = records[ri];
             const uint8_t* seq = raw_data + rec.seq.off;
             const uint32_t rlen = rec.seq.len;
             const bool long_read = (rlen >= 300);
@@ -787,6 +793,7 @@ struct DnaCodec {
                         err_win = (err_win << 1) & (long_read ? 0x3FFu : 0xFFu);
                         ref_pos += ref_dir;
                     } else {
+                        if (out_mm) out_mm[g_base_read + p] = 1;
                         int err_type = 0;
                         if (long_read) {
                             bool can_del = false;
@@ -855,7 +862,12 @@ struct DnaCodec {
             }
             flush_pending();
             hptr[hlen++] = 4;
+            g_base_read += rlen;
+            if (reads_done_ptr && ((ri + 1) & (pub_step - 1u)) == 0) {
+                reads_done_ptr->store(ri + 1, std::memory_order_release);
+            }
         }
+        if (reads_done_ptr) reads_done_ptr->store(nreads, std::memory_order_release);
     }
 
     void encode_block(
@@ -865,7 +877,8 @@ struct DnaCodec {
         uint64_t total_bases,
         uint8_t& out_dna_flags,
         std::vector<uint8_t>& out_mismatch_flags,
-        bool fast_mode = false)
+        bool fast_mode = false,
+        std::atomic<uint32_t>* reads_done_ptr = nullptr)
     {
         bool has_N = false;
         bool has_ext = false;
@@ -887,17 +900,17 @@ struct DnaCodec {
                                          : ((avg_len >= 300) ? 1u : 0u);
         bool use_o11 = false;
         init_tables(total_bases, sample_mask, use_o11, fast_mode);
-        out_mismatch_flags.clear();
+        uint8_t* mm_ptr = (out_mismatch_flags.size() == total_bases) ? out_mismatch_flags.data() : nullptr;
 
         auto dispatch_o11_rc = [&](auto has_n_tag, auto has_ext_tag) {
             constexpr bool HN = decltype(has_n_tag)::value;
             constexpr bool HE = decltype(has_ext_tag)::value;
             if (use_o11) {
-                if (rc_sym) encode_block_impl<HN, HE, true, true>(rc, raw_data, records, total_bases, sample_mask);
-                else        encode_block_impl<HN, HE, true, false>(rc, raw_data, records, total_bases, sample_mask);
+                if (rc_sym) encode_block_impl<HN, HE, true, true>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
+                else        encode_block_impl<HN, HE, true, false>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
             } else {
-                if (rc_sym) encode_block_impl<HN, HE, false, true>(rc, raw_data, records, total_bases, sample_mask);
-                else        encode_block_impl<HN, HE, false, false>(rc, raw_data, records, total_bases, sample_mask);
+                if (rc_sym) encode_block_impl<HN, HE, false, true>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
+                else        encode_block_impl<HN, HE, false, false>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
             }
         };
 
@@ -918,7 +931,8 @@ struct DnaCodec {
         uint32_t sample_mask,
         uint32_t pub_step,
         std::vector<uint8_t>& out_seqs,
-        std::atomic<uint32_t>* reads_done_ptr)
+        std::atomic<uint32_t>* reads_done_ptr,
+        uint8_t* out_mm = nullptr)
     {
         hist_buf.resize(total_bases + lengths.size() + 32);
         uint8_t* const hptr = hist_buf.data();
@@ -1075,6 +1089,7 @@ struct DnaCodec {
                         err_win = (err_win << 1) & (long_read ? 0x3FFu : 0xFFu);
                         ref_pos += ref_dir;
                     } else {
+                        if (out_mm) out_mm[g_base] = 1;
                         int err_type = 0;
                         if (long_read) {
                             err_type = err_type_model[std::min(ecnt, 3)].decode(rc);
@@ -1169,18 +1184,18 @@ struct DnaCodec {
         init_tables(total_bases, sample_mask, use_o11, fast_mode);
 
         if (out_seqs.size() != total_bases) out_seqs.resize(total_bases);
-        out_mismatch_flags.clear();
+        uint8_t* mm_ptr = (out_mismatch_flags.size() == total_bases) ? out_mismatch_flags.data() : nullptr;
         const uint32_t pub_step = (avg_len >= 300) ? 4u : 64u;
 
         auto dispatch_o11_rc = [&](auto has_n_tag, auto has_ext_tag) {
             constexpr bool HN = decltype(has_n_tag)::value;
             constexpr bool HE = decltype(has_ext_tag)::value;
             if (use_o11) {
-                if (rc_sym) decode_block_impl<HN, HE, true, true>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-                else        decode_block_impl<HN, HE, true, false>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
+                if (rc_sym) decode_block_impl<HN, HE, true, true>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
+                else        decode_block_impl<HN, HE, true, false>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
             } else {
-                if (rc_sym) decode_block_impl<HN, HE, false, true>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-                else        decode_block_impl<HN, HE, false, false>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
+                if (rc_sym) decode_block_impl<HN, HE, false, true>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
+                else        decode_block_impl<HN, HE, false, false>(rc, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
             }
         };
 
@@ -1210,6 +1225,7 @@ struct DnaCodec {
         size_t hist_base = 0;
         const uint8_t* seq = nullptr;
         uint8_t* out_seq = nullptr;
+        uint8_t* out_mm = nullptr;
 
         uint32_t fwd_kmer = 0;
         uint32_t rc_kmer = 0;
@@ -1279,7 +1295,9 @@ struct DnaCodec {
         const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
         uint64_t total_bases,
-        uint32_t sample_mask)
+        uint32_t sample_mask,
+        uint8_t* out_mm = nullptr,
+        std::atomic<uint32_t>* reads_done_ptr = nullptr)
     {
         const uint32_t nreads = static_cast<uint32_t>(records.size());
         const size_t hcap = static_cast<size_t>(total_bases) + nreads + 32;
@@ -1288,12 +1306,16 @@ struct DnaCodec {
         uint8_t* const hptr = hist_buf.data();
 
         std::vector<size_t> hist_off(nreads + 1);
+        std::vector<uint64_t> seq_off(nreads + 1);
         hist_off[0] = 1;
+        seq_off[0] = 0;
         for (uint32_t i = 0; i < nreads; ++i) {
             hist_off[i + 1] = hist_off[i] + records[i].seq.len + 1;
+            seq_off[i + 1] = seq_off[i] + records[i].seq.len;
         }
 
         const uint64_t avg_len = nreads ? (total_bases / nreads) : 0;
+        const uint32_t pub_step = (avg_len >= 300) ? 4u : 64u;
         const uint32_t chunk_sz = (avg_len < 300 && nreads >= 256) ? 16u : 1u;
         const uint32_t stagger = (avg_len >= 64) ? std::min<uint32_t>(64u, static_cast<uint32_t>(avg_len / LANES)) : 16u;
 
@@ -1304,6 +1326,7 @@ struct DnaCodec {
         std::array<std::array<Count4, 16>, LANES> lane_o2{};
         uint32_t next_ri = 0;
         int live = 0;
+        uint32_t completed_reads = 0;
 
         auto load_next = [&](DnaLane& L) {
             while (true) {
@@ -1330,6 +1353,7 @@ struct DnaCodec {
                 L.active_lane = true;
                 L.hist_base = hist_off[ri];
                 L.seq = raw_data + records[ri].seq.off;
+                L.out_mm = out_mm ? (out_mm + seq_off[ri]) : nullptr;
                 return true;
             }
         };
@@ -1497,6 +1521,7 @@ struct DnaCodec {
                             L.err_win = (L.err_win << 1) & (long_read ? 0x3FFu : 0xFFu);
                             L.ref_pos += L.ref_dir;
                         } else {
+                            if (L.out_mm) L.out_mm[p] = 1;
                             int err_type = 0;
                             if (long_read) {
                                 bool can_del = false;
@@ -1575,8 +1600,18 @@ struct DnaCodec {
                 if (++L.p >= rlen) {
                     flush_pending();
                     if (!load_next(L)) --live;
+                    if (reads_done_ptr && pending_lanes == 0 && ((++completed_reads) & (pub_step - 1u)) == 0) {
+                        uint32_t min_ri = next_ri;
+                        for (int j = 0; j < LANES; ++j) {
+                            if (lanes[j].active_lane && lanes[j].ri < min_ri) min_ri = lanes[j].ri;
+                        }
+                        reads_done_ptr->store(min_ri, std::memory_order_release);
+                    }
                 }
             }
+        }
+        if (reads_done_ptr) {
+            reads_done_ptr->store(nreads, std::memory_order_release);
         }
     }
 
@@ -1588,7 +1623,8 @@ struct DnaCodec {
         uint32_t sample_mask,
         uint32_t pub_step,
         std::vector<uint8_t>& out_seqs,
-        std::atomic<uint32_t>* reads_done_ptr)
+        std::atomic<uint32_t>* reads_done_ptr,
+        uint8_t* out_mm = nullptr)
     {
         const uint32_t nreads = static_cast<uint32_t>(lengths.size());
         const size_t hcap = static_cast<size_t>(total_bases) + nreads + 32;
@@ -1644,6 +1680,7 @@ struct DnaCodec {
                 L.active_lane = true;
                 L.hist_base = hist_off[ri];
                 L.out_seq = out_base + seq_off[ri];
+                L.out_mm = out_mm ? (out_mm + seq_off[ri]) : nullptr;
                 return true;
             }
         };
@@ -1793,6 +1830,7 @@ struct DnaCodec {
                             L.err_win = (L.err_win << 1) & (long_read ? 0x3FFu : 0xFFu);
                             L.ref_pos += L.ref_dir;
                         } else {
+                            if (L.out_mm) L.out_mm[p] = 1;
                             int err_type = 0;
                             if (long_read) {
                                 err_type = lane_err_type[k][std::min(ecnt, 3)].decode(rc);
@@ -1881,7 +1919,8 @@ struct DnaCodec {
         uint64_t total_bases,
         uint8_t& out_dna_flags,
         std::vector<uint8_t>& out_mismatch_flags,
-        bool fast_mode = false)
+        bool fast_mode = false,
+        std::atomic<uint32_t>* reads_done_ptr = nullptr)
     {
         bool has_N = false;
         bool has_ext = false;
@@ -1903,7 +1942,7 @@ struct DnaCodec {
                                          : ((avg_len >= 300) ? 1u : 0u);
         bool use_o11 = false;
         init_tables(total_bases, sample_mask, use_o11, fast_mode);
-        out_mismatch_flags.clear();
+        uint8_t* mm_ptr = (out_mismatch_flags.size() == total_bases) ? out_mismatch_flags.data() : nullptr;
 
         if (has_ext || records.size() < 16 || total_bases < 500000) {
             RangeEncoder rc(total_bases / 4 + 4096);
@@ -1911,11 +1950,11 @@ struct DnaCodec {
                 constexpr bool HN = decltype(has_n_tag)::value;
                 constexpr bool HE = decltype(has_ext_tag)::value;
                 if (use_o11) {
-                    if (rc_sym) encode_block_impl<HN, HE, true, true>(rc, raw_data, records, total_bases, sample_mask);
-                    else        encode_block_impl<HN, HE, true, false>(rc, raw_data, records, total_bases, sample_mask);
+                    if (rc_sym) encode_block_impl<HN, HE, true, true>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
+                    else        encode_block_impl<HN, HE, true, false>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
                 } else {
-                    if (rc_sym) encode_block_impl<HN, HE, false, true>(rc, raw_data, records, total_bases, sample_mask);
-                    else        encode_block_impl<HN, HE, false, false>(rc, raw_data, records, total_bases, sample_mask);
+                    if (rc_sym) encode_block_impl<HN, HE, false, true>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
+                    else        encode_block_impl<HN, HE, false, false>(rc, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
                 }
             };
             if (!has_ext) {
@@ -1942,11 +1981,11 @@ struct DnaCodec {
             constexpr bool HN = decltype(has_n_tag)::value;
             constexpr bool HE = decltype(has_ext_tag)::value;
             if (use_o11) {
-                if (rc_sym) encode_block_interleaved<LANES, HN, HE, true, true>(rcs, raw_data, records, total_bases, sample_mask);
-                else        encode_block_interleaved<LANES, HN, HE, true, false>(rcs, raw_data, records, total_bases, sample_mask);
+                if (rc_sym) encode_block_interleaved<LANES, HN, HE, true, true>(rcs, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
+                else        encode_block_interleaved<LANES, HN, HE, true, false>(rcs, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
             } else {
-                if (rc_sym) encode_block_interleaved<LANES, HN, HE, false, true>(rcs, raw_data, records, total_bases, sample_mask);
-                else        encode_block_interleaved<LANES, HN, HE, false, false>(rcs, raw_data, records, total_bases, sample_mask);
+                if (rc_sym) encode_block_interleaved<LANES, HN, HE, false, true>(rcs, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
+                else        encode_block_interleaved<LANES, HN, HE, false, false>(rcs, raw_data, records, total_bases, sample_mask, mm_ptr, reads_done_ptr);
             }
         };
         if (!has_ext) {
@@ -2021,18 +2060,18 @@ struct DnaCodec {
         init_tables(total_bases, sample_mask, use_o11, fast_mode);
 
         if (out_seqs.size() != total_bases) out_seqs.resize(total_bases);
-        out_mismatch_flags.clear();
+        uint8_t* mm_ptr = (out_mismatch_flags.size() == total_bases) ? out_mismatch_flags.data() : nullptr;
         const uint32_t pub_step = (avg_len >= 300) ? 4u : 64u;
 
         auto dispatch = [&](auto has_n_tag, auto has_ext_tag) {
             constexpr bool HN = decltype(has_n_tag)::value;
             constexpr bool HE = decltype(has_ext_tag)::value;
             if (use_o11) {
-                if (rc_sym) decode_block_interleaved<LANES, HN, HE, true, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-                else        decode_block_interleaved<LANES, HN, HE, true, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
+                if (rc_sym) decode_block_interleaved<LANES, HN, HE, true, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
+                else        decode_block_interleaved<LANES, HN, HE, true, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
             } else {
-                if (rc_sym) decode_block_interleaved<LANES, HN, HE, false, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-                else        decode_block_interleaved<LANES, HN, HE, false, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
+                if (rc_sym) decode_block_interleaved<LANES, HN, HE, false, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
+                else        decode_block_interleaved<LANES, HN, HE, false, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr, mm_ptr);
             }
         };
         if (!has_ext) {

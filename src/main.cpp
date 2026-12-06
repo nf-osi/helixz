@@ -173,7 +173,10 @@ static std::vector<uint8_t> compress_block(
     std::vector<uint8_t> hdr_out;
     std::vector<uint8_t> qual_out;
 
-    auto encode_hdr_qual_fn = [&]() {
+    std::vector<uint8_t> mismatch_flags(blk.total_bases, 0);
+    std::atomic<uint32_t> enc_dna_reads_done{0};
+
+    auto encode_hdr_qual_fn = [&](const std::atomic<uint32_t>* done_ptr) {
         if (!canonical_hdr) {
             auto t0 = std::chrono::steady_clock::now();
             RangeEncoder rc_hdr(blk.total_header_bytes / 4 + 4096);
@@ -194,8 +197,7 @@ static std::vector<uint8_t> compress_block(
             if (ultra_mode) {
                 PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
             } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
+                ws.qcodec.encode_block(rc_qual, active_data, blk.records, mismatch_flags, qual_alpha, qual_mode_sym, done_ptr);
             }
             rc_qual.finish();
             qual_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -205,22 +207,22 @@ static std::vector<uint8_t> compress_block(
 
     std::future<void> hq_fut;
     if (threads >= 2) {
-        hq_fut = std::async(std::launch::async, encode_hdr_qual_fn);
+        hq_fut = std::async(std::launch::async, encode_hdr_qual_fn, &enc_dna_reads_done);
     }
 
     // 2. DNA stream on main thread (Reference/Pangenome Graph or Reference-Free)
     uint8_t dna_flags = 0;
-    std::vector<uint8_t> mismatch_flags;
     std::vector<uint8_t> dna_out;
     {
         auto t0 = std::chrono::steady_clock::now();
+        std::atomic<uint32_t>* enc_pub = (threads >= 2) ? &enc_dna_reads_done : nullptr;
         if (use_ref) {
             RangeEncoder rc_dna(blk.total_bases / 4 + 4096);
-            RefPanGraphCodec::encode_block(rc_dna, active_data, blk, *ref_graph, base_idx);
+            RefPanGraphCodec::encode_block(rc_dna, active_data, blk, *ref_graph, base_idx, mismatch_flags.data(), enc_pub);
             rc_dna.finish();
             dna_out = std::move(rc_dna.out);
         } else {
-            ws.dcodec.encode_block_streams(dna_out, active_data, blk.records, blk.total_bases, dna_flags, mismatch_flags, fast_mode);
+            ws.dcodec.encode_block_streams(dna_out, active_data, blk.records, blk.total_bases, dna_flags, mismatch_flags, fast_mode, enc_pub);
         }
         stats.dna_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -228,7 +230,7 @@ static std::vector<uint8_t> compress_block(
     if (threads >= 2) {
         hq_fut.get();
     } else {
-        encode_hdr_qual_fn();
+        encode_hdr_qual_fn(nullptr);
     }
     stats.hdr_ms = hdr_ms_local;
     stats.qual_ms = qual_ms_local;
@@ -384,7 +386,7 @@ static bool decompress_block(
 
     std::vector<uint8_t>& seqs = ws.seqs;
     seqs.resize(total_bases); // pre-allocated so pointer is immutable during streaming!
-    std::vector<uint8_t> mismatch_flags;
+    std::vector<uint8_t> mismatch_flags(total_bases, 0);
     std::vector<uint8_t>& quals = ws.quals;
     DecodedHeaders dh;
     std::atomic<uint32_t> dna_reads_done{0};
@@ -414,8 +416,7 @@ static bool decompress_block(
             if (ultra_mode) {
                 PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, done_ptr);
             } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, done_ptr);
+                ws.qcodec.decode_block(rc_qual, lengths, seqs, mismatch_flags, qual_alpha, qual_mode_sym, quals, done_ptr);
             }
         }
     };
@@ -424,7 +425,7 @@ static bool decompress_block(
     auto decode_dna_fn = [&](std::atomic<uint32_t>* done_ptr) {
         if (use_ref) {
             RangeDecoder rc_dna(dna_ptr, dna_sz);
-            RefPanGraphCodec::decode_block(rc_dna, lengths, *ref_graph, seqs, done_ptr);
+            RefPanGraphCodec::decode_block(rc_dna, lengths, *ref_graph, seqs, done_ptr, mismatch_flags.data());
         } else {
             if (!ws.dcodec.decode_block_streams(dna_ptr, dna_sz, lengths, total_bases, dna_flags, seqs, mismatch_flags, done_ptr)) {
                 dna_ok = false;

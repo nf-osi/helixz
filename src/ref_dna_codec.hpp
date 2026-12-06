@@ -515,7 +515,9 @@ struct RefPanGraphCodec {
         const uint8_t* raw_buf,
         const FastqBlock& blk,
         const std::string& ref_graph,
-        const BaseRefIndex* base_idx = nullptr)
+        const BaseRefIndex* base_idx = nullptr,
+        uint8_t* out_mm = nullptr,
+        std::atomic<uint32_t>* ready_reads = nullptr)
     {
         LiveGraph g;
         if (base_idx) g.init_from_base(base_idx);
@@ -532,8 +534,10 @@ struct RefPanGraphCodec {
 
         int64_t prev_mapped_pos = 0;
         std::vector<uint8_t> nov;
+        uint64_t base_off = 0;
 
-        for (const auto& rec : blk.records) {
+        for (size_t ri = 0; ri < blk.records.size(); ++ri) {
+            const auto& rec = blk.records[ri];
             const uint8_t* s = raw_buf + rec.seq.off;
             uint32_t L = rec.seq.len;
 
@@ -555,6 +559,8 @@ struct RefPanGraphCodec {
                     }
                 }
                 g.append_novel(nov.data(), L, true);
+                base_off += L;
+                if (ready_reads) ready_reads->store(static_cast<uint32_t>(ri + 1), std::memory_order_release);
                 continue;
             }
 
@@ -625,6 +631,7 @@ struct RefPanGraphCodec {
                 if (is_m) {
                     streak++; mm_win = 0; prev_b = qb; rpos += step;
                 } else {
+                    if (out_mm) out_mm[base_off + j] = 1;
                     streak = 0;
                     bool did_indel = false;
                     if (is_long && j + 5 < L && in_b) {
@@ -676,7 +683,12 @@ struct RefPanGraphCodec {
                     }
                 }
             }
+            base_off += L;
+            if (ready_reads && (((ri + 1) & 31u) == 0 || ri + 1 == blk.records.size())) {
+                ready_reads->store(static_cast<uint32_t>(ri + 1), std::memory_order_release);
+            }
         }
+        if (ready_reads) ready_reads->store(static_cast<uint32_t>(blk.records.size()), std::memory_order_release);
     }
 
     static void decode_block(
@@ -684,7 +696,8 @@ struct RefPanGraphCodec {
         const std::vector<uint32_t>& lengths,
         const std::string& ref_graph,
         std::vector<uint8_t>& dna_out,
-        std::atomic<uint32_t>* ready_reads = nullptr)
+        std::atomic<uint32_t>* ready_reads = nullptr,
+        uint8_t* out_mm = nullptr)
     {
         uint64_t total_bases = 0;
         for (uint32_t l : lengths) total_bases += l;
@@ -782,6 +795,7 @@ struct RefPanGraphCodec {
                 if (__builtin_expect(bm_match[mbin][pbin].decode(rd, 5) != 0, 1)) {
                     qb = rb; streak++; mm_win = 0; prev_b = qb; rpos += step;
                 } else {
+                    if (out_mm) out_mm[base_off + j] = 1;
                     streak = 0;
                     bool did_indel = false;
                     if (is_long && j + 5 < L && in_b) {
