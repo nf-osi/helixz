@@ -174,15 +174,18 @@ static std::vector<uint8_t> compress_block(
     std::vector<uint8_t> qual_out;
 
     auto encode_hdr_qual_fn = [&]() {
+        std::vector<uint16_t> spatial_keys;
         if (!canonical_hdr) {
             auto t0 = std::chrono::steady_clock::now();
             RangeEncoder rc_hdr(blk.total_header_bytes / 4 + 4096);
             HeaderCodecState hstate;
+            spatial_keys.reserve(blk.records.size());
             for (const auto& rec : blk.records) {
                 const uint8_t* hp = active_data + rec.header.off;
                 const uint8_t* pp = active_data + rec.plus.off;
                 hstate.encode_header(rc_hdr, hp, rec.header.len);
                 hstate.encode_plus(rc_hdr, pp, rec.plus.len, hp, rec.header.len);
+                spatial_keys.push_back(QualCodec::parse_illumina_spatial_key(hp, rec.header.len));
             }
             rc_hdr.finish();
             hdr_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -195,7 +198,8 @@ static std::vector<uint8_t> compress_block(
                 PaqQualCodec::encode_block(rc_qual, active_data, blk, qual_alpha, qual_mode_sym);
             } else {
                 std::vector<uint8_t> empty_mm;
-                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym);
+                ws.qcodec.encode_block(rc_qual, active_data, blk.records, empty_mm, qual_alpha, qual_mode_sym,
+                                       canonical_hdr ? nullptr : &spatial_keys);
             }
             rc_qual.finish();
             qual_ms_local = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -390,11 +394,13 @@ static bool decompress_block(
     std::atomic<uint32_t> dna_reads_done{0};
 
     auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* done_ptr) {
+        std::vector<uint16_t> spatial_keys;
         if (!canonical_hdr) {
             dh.hdr_buf.reserve(static_cast<size_t>(num_reads) * 48);
             dh.hdr_off.reserve(static_cast<size_t>(num_reads) + 1);
             dh.plus_buf.reserve(static_cast<size_t>(num_reads) * 4);
             dh.plus_off.reserve(static_cast<size_t>(num_reads) + 1);
+            spatial_keys.reserve(num_reads);
             RangeDecoder rc_hdr(hdr_ptr, hdr_sz);
             HeaderCodecState hstate;
             for (uint32_t i = 0; i < num_reads; ++i) {
@@ -402,6 +408,7 @@ static bool decompress_block(
                 hstate.decode_header(rc_hdr, dh.hdr_buf);
                 uint64_t hs = dh.hdr_off.back();
                 uint32_t hl = static_cast<uint32_t>(dh.hdr_buf.size() - hs);
+                spatial_keys.push_back(QualCodec::parse_illumina_spatial_key(dh.hdr_buf.data() + hs, hl));
 
                 dh.plus_off.push_back(dh.plus_buf.size());
                 hstate.decode_plus(rc_hdr, dh.plus_buf, dh.hdr_buf.data() + hs, hl);
@@ -415,7 +422,8 @@ static bool decompress_block(
                 PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, done_ptr);
             } else {
                 std::vector<uint8_t> empty_mm;
-                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, done_ptr);
+                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals, done_ptr,
+                                       canonical_hdr ? nullptr : &spatial_keys);
             }
         }
     };

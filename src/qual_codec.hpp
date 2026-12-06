@@ -578,23 +578,67 @@ struct QualCodec {
         if (stride > 64) __builtin_prefetch(p + 64, 1, 1);
     }
 
+    static inline uint16_t parse_illumina_spatial_key(const uint8_t* hdr, uint32_t len) {
+        if (!hdr || len < 7) return 0xFFFFu;
+        // Find the last colon-separated triple of integers tile:X:Y (stopping before '/' or whitespace at end)
+        uint32_t end = len;
+        // Trim trailing /1 or /2 if present
+        if (end >= 2 && hdr[end - 2] == '/' && (hdr[end - 1] == '1' || hdr[end - 1] == '2')) end -= 2;
+        // Scan backward to extract 3 decimal integers separated by ':'
+        uint32_t vals[3]{};
+        int found = 0;
+        int i = static_cast<int>(end) - 1;
+        // If there is a space after the colon-rich field (e.g., "@id ... 1:N:0:ACT"), find the token with >=3 colons
+        while (i >= 0 && found < 3) {
+            // Skip any non-digit at end of first attempt only if we haven't started
+            int tok_end = i;
+            uint32_t v = 0, mul = 1;
+            int nd = 0;
+            while (i >= 0 && hdr[i] >= '0' && hdr[i] <= '9') {
+                if (nd < 9) { v += static_cast<uint32_t>(hdr[i] - '0') * mul; mul *= 10; }
+                ++nd;
+                --i;
+            }
+            if (nd == 0 || nd > 9) {
+                // Jump back before previous whitespace and retry once
+                if (found > 0) return 0xFFFFu;
+                while (i >= 0 && hdr[i] != ' ' && hdr[i] != '\t') --i;
+                while (i >= 0 && (hdr[i] == ' ' || hdr[i] == '\t')) --i;
+                if (i >= 1 && hdr[i - 1] == '/' && (hdr[i] == '1' || hdr[i] == '2')) i -= 2;
+                continue;
+            }
+            vals[found++] = v;
+            if (found < 3) {
+                if (i < 0 || hdr[i] != ':') return 0xFFFFu;
+                --i;
+            }
+        }
+        if (found < 3) return 0xFFFFu;
+        uint32_t y = vals[0], x = vals[1], tile = vals[2];
+        uint32_t h = (tile * 2654435761u) ^ ((x >> 9) * 101u) ^ ((y >> 9) * 1009u);
+        return static_cast<uint16_t>((h ^ (h >> 16)) & 1023u);
+    }
+
     template <int SUB_MODE>
     static inline void compute_short_ctx(
         int q1, int q2, int q3, int mode_id, uint32_t run_len, int ewma_d,
         uint32_t p, uint32_t t35, uint32_t t65, uint32_t t85,
+        int r_prior4, int r_prior2,
         uint32_t& out_cctx, uint32_t& out_fctx)
     {
-        constexpr int sub_cnt = (SUB_MODE == 0) ? 512 : ((SUB_MODE == 1) ? 256 : 64);
+        constexpr int sub_cnt = (SUB_MODE == 0) ? 1024 : ((SUB_MODE == 1) ? 512 : 64);
         int q2d = q2_detail16(q1, q2, q3, mode_id, run_len, p);
         int pb8 = pos_bin8_fast(p, t35, t65, t85);
         out_cctx = static_cast<uint32_t>(q1 * 16 + q2d);
         uint32_t sub;
         if constexpr (SUB_MODE == 0) {
             int rb = (run_len == 0) ? 0 : ((run_len < 3) ? 1 : ((run_len < 10) ? 2 : 3));
-            sub = static_cast<uint32_t>(((q2 & 3) << 7) | ((q3 & 3) << 5) | (rb << 3) | pb8);
+            if (p == 0) sub = static_cast<uint32_t>(r_prior4);
+            else sub = static_cast<uint32_t>((r_prior2 << 9) | ((q2 & 3) << 7) | ((q3 & 3) << 5) | (rb << 3) | pb8);
         } else if constexpr (SUB_MODE == 1) {
             int vol = (ewma_d >= 16) ? 1 : 0;
-            sub = static_cast<uint32_t>((q2d << 4) | (pb8 << 1) | vol);
+            if (p == 0) sub = static_cast<uint32_t>((15u << 5) | r_prior4);
+            else sub = static_cast<uint32_t>((q2d << 5) | (pb8 << 2) | (vol << 1) | r_prior2);
         } else {
             sub = static_cast<uint32_t>(((q2d >> 1) << 3) | pb8);
         }
@@ -637,13 +681,31 @@ struct QualCodec {
     void encode_short_impl(
         RangeEncoder& rc, const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
+        const uint16_t* spatial_keys,
         const uint8_t* char_to_id, int q_alpha, int mode_id)
     {
-        for (const auto& rec : records) {
+        std::array<int32_t, 1024> tile_q;
+        tile_q.fill(mode_id * 16);
+        int32_t prev_q = mode_id * 16;
+        int32_t glob_q = mode_id * 16;
+        uint16_t prev_skey = 0xFFFFu;
+
+        for (size_t ri = 0; ri < records.size(); ++ri) {
+            const auto& rec = records[ri];
             const uint8_t* seq = raw_data + rec.seq.off;
             const uint8_t* qual = raw_data + rec.qual.off;
             const uint32_t rlen = rec.qual.len;
             if (rlen == 0) continue;
+
+            uint16_t skey = spatial_keys ? spatial_keys[ri] : 0xFFFFu;
+            int32_t est = (skey < 1024)
+                ? ((skey == prev_skey) ? ((prev_q * 3 + tile_q[skey]) >> 2)
+                                       : ((prev_q + tile_q[skey] * 3) >> 2))
+                : prev_q;
+            int32_t diff_g = est - glob_q;
+            int r_prior4 = (diff_g < -q_alpha * 3) ? 0 : ((diff_g < -q_alpha) ? 1 : ((diff_g < q_alpha) ? 2 : 3));
+            int r_prior2 = (r_prior4 < 2) ? 0 : 1;
+
             const uint32_t eff_len = std::max<uint32_t>(1, rlen);
             const uint32_t t35 = (35u * eff_len + 99u) / 100u;
             const uint32_t t65 = (65u * eff_len + 99u) / 100u;
@@ -651,9 +713,11 @@ struct QualCodec {
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
             int ewma_d = 0;
+            uint64_t qsum = 0;
 
             for (uint32_t p = 0; p < rlen; ++p) {
                 int q = char_to_id[qual[p]];
+                qsum += static_cast<uint32_t>(q);
                 if (__builtin_expect(seq[p] == 'N' || seq[p] == 'n', 0)) {
                     uint32_t nctx = (p == 0) ? 0u : 1u;
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
@@ -661,7 +725,7 @@ struct QualCodec {
                     cdf_N.encode_cdf_only(rc, ncdf, q);
                 } else {
                     uint32_t cctx, fctx;
-                    compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, cctx, fctx);
+                    compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, r_prior4, r_prior2, cctx, fctx);
                     uint16_t cobs = cdf_o1.obs[cctx];
                     if (__builtin_expect(cobs >= 20, 1)) {
                         uint16_t* fcdf = cdf_A.ptr_of(fctx);
@@ -683,6 +747,13 @@ struct QualCodec {
                 else run_len = 0;
                 ewma_d += ((diff * 16) - ewma_d) >> 3;
                 q3 = q2; q2 = q1; q1 = q;
+            }
+            int32_t cur_q = static_cast<int32_t>((qsum * 16) / rlen);
+            prev_q = cur_q;
+            glob_q += (cur_q - glob_q) >> 6;
+            if (skey < 1024) {
+                tile_q[skey] += (cur_q - tile_q[skey]) >> 3;
+                prev_skey = skey;
             }
         }
     }
@@ -791,7 +862,8 @@ struct QualCodec {
         const std::vector<FastqRecordView>& records,
         const std::vector<uint8_t>& /*mismatch_flags*/,
         std::vector<uint8_t>& out_alphabet,
-        uint8_t& out_mode_sym)
+        uint8_t& out_mode_sym,
+        const std::vector<uint16_t>* spatial_keys = nullptr)
     {
         uint64_t counts[256]{};
         uint64_t total_bases = 0;
@@ -827,7 +899,7 @@ struct QualCodec {
         cdf_N.init(q_alpha, 2, 16, 4096, false);
 
         if (!long_mode) {
-            int sub_cnt = (q_alpha <= 8) ? 512 : ((q_alpha <= 56) ? 256 : 64);
+            int sub_cnt = (q_alpha <= 8) ? 1024 : ((q_alpha <= 56) ? 512 : 64);
             uint16_t stepO1 = (q_alpha <= 8) ? 24 : 12;
             uint16_t stepF  = (q_alpha <= 8) ? 20 : ((q_alpha <= 48) ? 10 : 8);
             uint16_t maxT   = (q_alpha <= 8) ? 4096 : 8192;
@@ -835,9 +907,10 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-            else                     encode_short_impl<2>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+            const uint16_t* sk = (spatial_keys && spatial_keys->size() == records.size()) ? spatial_keys->data() : nullptr;
+            if (sub_cnt == 1024)     encode_short_impl<0>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
+            else if (sub_cnt == 512) encode_short_impl<1>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
+            else                     encode_short_impl<2>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
             return;
         }
 
@@ -876,17 +949,34 @@ struct QualCodec {
     template <int SUB_MODE>
     void decode_short_impl(
         RangeDecoder& rc, const std::vector<uint32_t>& lengths,
-        const std::vector<uint8_t>& seqs, const uint8_t* alpha_ptr,
+        const std::vector<uint8_t>& seqs, const uint16_t* spatial_keys,
+        const uint8_t* alpha_ptr,
         int q_alpha, int mode_id, uint8_t* out_qptr,
         const std::atomic<uint32_t>* dna_reads_done)
     {
         const uint32_t nreads = static_cast<uint32_t>(lengths.size());
         uint64_t g_base = 0;
 
+        std::array<int32_t, 1024> tile_q;
+        tile_q.fill(mode_id * 16);
+        int32_t prev_q = mode_id * 16;
+        int32_t glob_q = mode_id * 16;
+        uint16_t prev_skey = 0xFFFFu;
+
         for (uint32_t ri = 0; ri < nreads; ++ri) {
             wait_for_read(dna_reads_done, ri);
             uint32_t rlen = lengths[ri];
             if (rlen == 0) continue;
+
+            uint16_t skey = spatial_keys ? spatial_keys[ri] : 0xFFFFu;
+            int32_t est = (skey < 1024)
+                ? ((skey == prev_skey) ? ((prev_q * 3 + tile_q[skey]) >> 2)
+                                       : ((prev_q + tile_q[skey] * 3) >> 2))
+                : prev_q;
+            int32_t diff_g = est - glob_q;
+            int r_prior4 = (diff_g < -q_alpha * 3) ? 0 : ((diff_g < -q_alpha) ? 1 : ((diff_g < q_alpha) ? 2 : 3));
+            int r_prior2 = (r_prior4 < 2) ? 0 : 1;
+
             const uint8_t* seq = seqs.data() + g_base;
             const uint32_t eff_len = std::max<uint32_t>(1, rlen);
             const uint32_t t35 = (35u * eff_len + 99u) / 100u;
@@ -895,6 +985,7 @@ struct QualCodec {
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
             int ewma_d = 0;
+            uint64_t qsum = 0;
 
             for (uint32_t p = 0; p < rlen; ++p, ++g_base) {
                 int q = 0;
@@ -905,7 +996,7 @@ struct QualCodec {
                     q = cdf_N.decode_cdf_only_hint(rc, ncdf, 0);
                 } else {
                     uint32_t cctx, fctx;
-                    compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, cctx, fctx);
+                    compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, r_prior4, r_prior2, cctx, fctx);
                     uint16_t cobs = cdf_o1.obs[cctx];
                     if (__builtin_expect(cobs >= 20, 1)) {
                         uint16_t* fcdf = cdf_A.ptr_of(fctx);
@@ -923,11 +1014,19 @@ struct QualCodec {
                 }
 
                 out_qptr[g_base] = alpha_ptr[q];
+                qsum += static_cast<uint32_t>(q);
                 int diff = std::abs(q - q1);
                 if (q == q1) ++run_len;
                 else run_len = 0;
                 ewma_d += ((diff * 16) - ewma_d) >> 3;
                 q3 = q2; q2 = q1; q1 = q;
+            }
+            int32_t cur_q = static_cast<int32_t>((qsum * 16) / rlen);
+            prev_q = cur_q;
+            glob_q += (cur_q - glob_q) >> 6;
+            if (skey < 1024) {
+                tile_q[skey] += (cur_q - tile_q[skey]) >> 3;
+                prev_skey = skey;
             }
         }
     }
@@ -1038,7 +1137,8 @@ struct QualCodec {
         const std::vector<uint8_t>& alphabet,
         uint8_t mode_sym,
         std::vector<uint8_t>& out_quals,
-        const std::atomic<uint32_t>* dna_reads_done = nullptr)
+        const std::atomic<uint32_t>* dna_reads_done = nullptr,
+        const std::vector<uint16_t>* spatial_keys = nullptr)
     {
         uint64_t total_bases = seqs.size();
         out_quals.resize(total_bases);
@@ -1056,7 +1156,7 @@ struct QualCodec {
         cdf_N.init(q_alpha, 2, 16, 4096, false);
 
         if (!long_mode) {
-            int sub_cnt = (q_alpha <= 8) ? 512 : ((q_alpha <= 56) ? 256 : 64);
+            int sub_cnt = (q_alpha <= 8) ? 1024 : ((q_alpha <= 56) ? 512 : 64);
             uint16_t stepO1 = (q_alpha <= 8) ? 24 : 12;
             uint16_t stepF  = (q_alpha <= 8) ? 20 : ((q_alpha <= 48) ? 10 : 8);
             uint16_t maxT   = (q_alpha <= 8) ? 4096 : 8192;
@@ -1064,9 +1164,10 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else                     decode_short_impl<2>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            const uint16_t* sk = (spatial_keys && spatial_keys->size() == lengths.size()) ? spatial_keys->data() : nullptr;
+            if (sub_cnt == 1024)     decode_short_impl<0>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            else if (sub_cnt == 512) decode_short_impl<1>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            else                     decode_short_impl<2>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
             return;
         }
 
