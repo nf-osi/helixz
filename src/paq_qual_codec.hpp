@@ -23,6 +23,7 @@ namespace helixz {
 struct PaqLogitTables {
     int16_t stretch_tbl[4096];
     uint16_t squash_tbl[4096];
+    int16_t tanh_tbl[4096]; // Q8 tanh in [-256, +256] for Q8 input in [-2048, +2047]
 
     PaqLogitTables() {
         for (int i = 0; i < 4096; ++i) {
@@ -34,10 +35,13 @@ struct PaqLogitTables {
             double x = (i - 2048) / 256.0;
             double p = 1.0 / (1.0 + std::exp(-x));
             squash_tbl[i] = static_cast<uint16_t>(std::clamp(static_cast<int>(std::lround(p * 4096.0)), 1, 4095));
+            double t = std::tanh(x);
+            tanh_tbl[i] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(t * 256.0)), -256, 256));
         }
     }
     inline int stretch(int p) const { return stretch_tbl[std::clamp(p, 0, 4095)]; }
     inline int squash(int x) const { return squash_tbl[std::clamp(x + 2048, 0, 4095)]; }
+    inline int tanh_q8(int x) const { return tanh_tbl[std::clamp(x + 2048, 0, 4095)]; }
 };
 
 inline const PaqLogitTables& paq_logit_tables() {
@@ -105,7 +109,9 @@ struct PaqAPM {
 
 struct PaqQualCodec {
     static constexpr int NM = 13;
+    static constexpr int NH = 8;
     static constexpr uint32_t MIX_CTX = 4096;
+    static constexpr uint32_t MLP_CTX = 64;
 
     static inline uint32_t h32(uint64_t x) {
         x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
@@ -133,6 +139,16 @@ struct PaqQualCodec {
     struct MixerState {
         PaqBitMap m[NM];
         std::vector<std::array<int32_t, NM>> W;
+        // 64-bank fixed-point Residual MLP: NM(13) -> NH(8) tanh -> 1 logit residual
+        struct MlpBank {
+            int32_t w1[NH][NM];
+            int32_t b1[NH];
+            int32_t w2[NH];
+        };
+        std::vector<MlpBank> mlp;
+        uint32_t last_hctx = 0;
+        int last_h[NH]{};
+
         PaqAPM apm1, apm2;
         std::vector<uint8_t> qhist;
         std::vector<uint32_t> lz_head;
@@ -153,6 +169,18 @@ struct PaqQualCodec {
             m[12].init(1 << 18);
             W.resize(MIX_CTX);
             for (auto& w : W) w.fill(65536 / NM);
+            mlp.resize(MLP_CTX);
+            for (auto& bank : mlp) {
+                for (int j = 0; j < NH; ++j) {
+                    bank.b1[j] = 0;
+                    bank.w2[j] = 0; // zero-init output weights -> zero cold-start regression!
+                    for (int i = 0; i < NM; ++i) {
+                        // Deterministic orthogonal-like symmetry-breaking init (Q12)
+                        uint32_t r = h32(static_cast<uint64_t>(j * 31 + i * 7 + 13));
+                        bank.w1[j][i] = ((r & 1u) ? 1 : -1) * static_cast<int32_t>(128 + (r & 127u));
+                    }
+                }
+            }
             apm1.init(2048);
             apm2.init(2048);
             qhist.clear();
@@ -186,12 +214,28 @@ struct PaqQualCodec {
 
             mctx_out = (((sc.q1_q & 15) << 8) | ((sc.ew_bin & 3) << 6) | (bctx & 63)) & (MIX_CTX - 1);
             const auto& w = W[mctx_out];
-            int64_t z = 0;
+            int64_t z_lin = 0;
             for (int i = 0; i < NM; ++i) {
                 x_out[i] = LT.stretch(m[i].pred(k_out[i]));
-                z += static_cast<int64_t>(w[i]) * x_out[i];
+                z_lin += static_cast<int64_t>(w[i]) * x_out[i];
             }
-            int logit = static_cast<int>(z >> 16);
+
+            // Residual 2-layer tanh MLP over all 13 stretched logits
+            last_hctx = (((sc.ew_bin & 3) << 4) | (bctx & 15)) & (MLP_CTX - 1);
+            const auto& bank = mlp[last_hctx];
+            int64_t z_mlp = 0;
+            for (int j = 0; j < NH; ++j) {
+                int64_t acc = static_cast<int64_t>(bank.b1[j]) << 8;
+                const int32_t* w1j = bank.w1[j];
+                for (int i = 0; i < NM; ++i) {
+                    acc += static_cast<int64_t>(w1j[i]) * x_out[i];
+                }
+                int h = LT.tanh_q8(static_cast<int>(acc >> 12));
+                last_h[j] = h;
+                z_mlp += static_cast<int64_t>(bank.w2[j]) * h;
+            }
+
+            int logit = std::clamp(static_cast<int>(z_lin >> 16) + static_cast<int>(z_mlp >> 12), -2047, 2047);
             p_mix_out = LT.squash(logit);
             int p_a1 = apm1.map(((sc.q1_q & 15) << 7) | (bctx & 127), logit);
             int p_a2 = apm2.map(((sc.pb8 & 7) << 8) | ((sc.ew_bin & 3) << 6) | (bctx & 63), logit);
@@ -205,6 +249,24 @@ struct PaqQualCodec {
                 int32_t dw = static_cast<int32_t>((static_cast<int64_t>(err) * x[i]) >> 16);
                 w[i] = std::clamp(w[i] + dw, -262144, 524288);
                 m[i].update(k[i], bit);
+            }
+            // Online fixed-point SGD backprop for Residual MLP
+            auto& bank = mlp[last_hctx];
+            for (int j = 0; j < NH; ++j) {
+                int h = last_h[j];
+                int32_t w2_old = bank.w2[j];
+                int32_t dw2 = static_cast<int32_t>((static_cast<int64_t>(err) * h) >> 13);
+                bank.w2[j] = std::clamp(w2_old + dw2, -16384, 16384);
+                int dtanh = 256 - ((h * h) >> 8);
+                int32_t g = static_cast<int32_t>((((static_cast<int64_t>(err) * w2_old) >> 12) * dtanh) >> 8);
+                if (g != 0) {
+                    bank.b1[j] = std::clamp(bank.b1[j] + (g >> 5), -32768, 32768);
+                    int32_t* w1j = bank.w1[j];
+                    for (int i = 0; i < NM; ++i) {
+                        int32_t dw1 = static_cast<int32_t>((static_cast<int64_t>(g) * x[i]) >> 17);
+                        w1j[i] = std::clamp(w1j[i] + dw1, -16384, 16384);
+                    }
+                }
             }
             apm1.update(bit);
             apm2.update(bit);
