@@ -13,6 +13,9 @@
 #include <unordered_map>
 #include <atomic>
 #include <array>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace helixz {
 
@@ -510,31 +513,66 @@ struct RefPanGraphCodec {
         }
     };
 
+    static inline int qual_bin4(uint8_t qch) {
+        int qp = static_cast<int>(qch) - 33;
+        if (qp <= 5) return 0;
+        if (qp <= 15) return 1;
+        if (qp <= 27) return 2;
+        return 3;
+    }
+
+    static inline void wait_qual_read(const std::atomic<uint32_t>* ready_ptr, uint32_t ri) {
+        if (!ready_ptr) return;
+        if (__builtin_expect(ready_ptr->load(std::memory_order_acquire) > ri, 1)) return;
+        for (int spins = 0; spins < 256; ++spins) {
+            if (ready_ptr->load(std::memory_order_acquire) > ri) return;
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+        while (ready_ptr->load(std::memory_order_acquire) <= ri) {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+    }
+
     static void encode_block(
         RangeEncoder& rc,
         const uint8_t* raw_buf,
         const FastqBlock& blk,
         const std::string& ref_graph,
-        const BaseRefIndex* base_idx = nullptr)
+        const BaseRefIndex* base_idx = nullptr,
+        bool use_qual_ctx = false,
+        const uint8_t* is_mate_r2 = nullptr)
     {
         LiveGraph g;
         if (base_idx) g.init_from_base(base_idx);
         else          g.init(ref_graph, true);
 
-        BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
-        BitModel bm_match[4][8];
+        BitModel bm_mapped, bm_strand, bm_near_pos;
+        BitModel bm_pe_opp_strand, bm_pe_near_pos;
+        BitModel bm_non_acgt[4];
+        BitModel bm_sage_fast[4], bm_sage_exact[4], bm_sage_more[4][2];
+        BitModel bm_match[4][8][4];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
         std::vector<Model4> m_unmapped(65536);
         BitTreeModel<8> bt_raw;
-        CleanIntCoder delta_coder, pos_delta_coder;
+        CleanIntCoder delta_coder, pos_delta_coder, pe_ins_coder, mm_gap_coder;
 
         int64_t prev_mapped_pos = 0;
+        bool prev_was_mapped = false;
+        bool prev_rc = false;
+        int64_t ema_ins = 300;
+        bool has_ins = false;
         std::vector<uint8_t> nov;
 
-        for (const auto& rec : blk.records) {
+        for (size_t ri = 0; ri < blk.records.size(); ++ri) {
+            const auto& rec = blk.records[ri];
             const uint8_t* s = raw_buf + rec.seq.off;
+            const uint8_t* q = use_qual_ctx ? (raw_buf + rec.qual.off) : nullptr;
             uint32_t L = rec.seq.len;
 
             auto anc = g.map_initial(s, L);
@@ -543,37 +581,62 @@ struct RefPanGraphCodec {
                 uint32_t ctx = 0;
                 nov.assign(L, 0);
                 for (uint32_t j = 0; j < L; ++j) {
+                    int qb4 = q ? qual_bin4(q[j]) : 3;
                     int b = base_to_2b(s[j]);
                     if (b < 0) {
-                        bm_non_acgt.encode(rc, 1, 5);
+                        bm_non_acgt[qb4].encode(rc, 1, 5);
                         bt_raw.encode(rc, s[j], 5);
                     } else {
-                        bm_non_acgt.encode(rc, 0, 5);
+                        bm_non_acgt[qb4].encode(rc, 0, 5);
                         m_unmapped[ctx & 65535].encode(rc, b);
                         ctx = (ctx << 2) | b;
                         nov[j] = static_cast<uint8_t>(b);
                     }
                 }
                 g.append_novel(nov.data(), L, true);
+                prev_was_mapped = false;
                 continue;
             }
 
-            bm_strand.encode(rc, anc.rc ? 1 : 0, 5);
-
-            // Near-prev-pos delta coding (automatic massive boost on coordinate-sorted / PE / optical-dup FASTQ!)
-            int64_t dp = anc.ref_pos - prev_mapped_pos;
-            bool is_near = (std::abs(dp) < 8192);
-            bm_near_pos.encode(rc, is_near ? 1 : 0, 5);
-            if (is_near) {
-                uint64_t zz = (dp >= 0) ? (static_cast<uint64_t>(dp) << 1) : ((static_cast<uint64_t>(-dp) << 1) - 1);
-                pos_delta_coder.encode_int(rc, zz);
+            bool is_pe = (is_mate_r2 != nullptr && is_mate_r2[ri] != 0 && prev_was_mapped);
+            if (is_pe) {
+                bool opp = (anc.rc != prev_rc);
+                bm_pe_opp_strand.encode(rc, opp ? 1 : 0, 5);
+                int64_t ins = prev_rc ? (prev_mapped_pos - anc.ref_pos) : (anc.ref_pos - prev_mapped_pos);
+                int64_t d_ins = ins - ema_ins;
+                bool is_pe_near = (std::abs(d_ins) < 8192);
+                bm_pe_near_pos.encode(rc, is_pe_near ? 1 : 0, 5);
+                if (is_pe_near) {
+                    uint64_t zz = (d_ins >= 0) ? (static_cast<uint64_t>(d_ins) << 1) : ((static_cast<uint64_t>(-d_ins) << 1) - 1);
+                    pe_ins_coder.encode_int(rc, zz);
+                    ema_ins = has_ins ? (ema_ins + ((ins - ema_ins) >> 4)) : ins;
+                    has_ins = true;
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = static_cast<uint64_t>(anc.ref_pos);
+                    for (int b = pbits - 1; b >= 0; --b) rc.encode_bit(2048, (u >> b) & 1);
+                }
             } else {
-                int pbits = 1;
-                while ((1ULL << pbits) < g.seq.size()) ++pbits;
-                uint64_t u = static_cast<uint64_t>(anc.ref_pos);
-                for (int b = pbits - 1; b >= 0; --b) rc.encode_bit(2048, (u >> b) & 1);
+                bm_strand.encode(rc, anc.rc ? 1 : 0, 5);
+
+                // Near-prev-pos delta coding (automatic massive boost on coordinate-sorted / PE / optical-dup FASTQ!)
+                int64_t dp = anc.ref_pos - prev_mapped_pos;
+                bool is_near = (std::abs(dp) < 8192);
+                bm_near_pos.encode(rc, is_near ? 1 : 0, 5);
+                if (is_near) {
+                    uint64_t zz = (dp >= 0) ? (static_cast<uint64_t>(dp) << 1) : ((static_cast<uint64_t>(-dp) << 1) - 1);
+                    pos_delta_coder.encode_int(rc, zz);
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = static_cast<uint64_t>(anc.ref_pos);
+                    for (int b = pbits - 1; b >= 0; --b) rc.encode_bit(2048, (u >> b) & 1);
+                }
             }
             prev_mapped_pos = anc.ref_pos;
+            prev_rc = anc.rc;
+            prev_was_mapped = true;
 
             int64_t rpos = anc.ref_pos;
             int step = anc.rc ? -1 : 1;
@@ -587,19 +650,74 @@ struct RefPanGraphCodec {
             uint32_t pbin_acc = 0;
             if (rpos >= 0 && rpos < gsz) __builtin_prefetch(gseq + rpos, 0, 1);
 
+            // SAGe streaming fast path for short mapped reads, enhanced with Phred quality conditioning
+            if (!is_long && L > 0) {
+                int min_qb = 3;
+                int last_lowq = -1;
+                if (q) {
+                    for (uint32_t j = 0; j < L; ++j) {
+                        int qb4 = qual_bin4(q[j]);
+                        if (qb4 < min_qb) min_qb = qb4;
+                        if (qb4 <= 1) last_lowq = static_cast<int>(j);
+                    }
+                }
+                int64_t end_rp = rpos + static_cast<int64_t>(L - 1) * step;
+                bool clean = (rpos >= 0 && rpos < gsz && end_rp >= 0 && end_rp < gsz);
+                uint16_t mm_pos[16];
+                uint8_t mm_qb[16], mm_rb[16], mm_pb[16];
+                int nmm = 0;
+                if (clean) {
+                    int pb = 0;
+                    for (uint32_t j = 0; j < L; ++j) {
+                        int qb = base_to_2b(s[j]);
+                        if (__builtin_expect(qb < 0, 0)) { clean = false; break; }
+                        int rb = gseq[rpos + static_cast<int64_t>(j) * step] ^ rc_xor;
+                        if (__builtin_expect(qb != rb, 0)) {
+                            if (nmm >= 16) { clean = false; break; }
+                            mm_pos[nmm] = static_cast<uint16_t>(j);
+                            mm_qb[nmm] = static_cast<uint8_t>(qb);
+                            mm_rb[nmm] = static_cast<uint8_t>(rb);
+                            mm_pb[nmm] = static_cast<uint8_t>(pb);
+                            ++nmm;
+                        }
+                        pb = qb;
+                    }
+                }
+                bm_sage_fast[min_qb].encode(rc, clean ? 1 : 0, 5);
+                if (__builtin_expect(clean, 1)) {
+                    bm_sage_exact[min_qb].encode(rc, (nmm == 0) ? 1 : 0, 5);
+                    if (nmm > 0) {
+                        uint32_t prev_p = 0;
+                        for (int m = 0; m < nmm; ++m) {
+                            uint32_t gap = static_cast<uint32_t>(mm_pos[m]) - prev_p;
+                            mm_gap_coder.encode_int(rc, gap);
+                            int sym = (mm_qb[m] > mm_rb[m]) ? (mm_qb[m] - 1) : mm_qb[m];
+                            m_sub[mm_rb[m]][mm_pb[m]].encode(rc, sym);
+                            int64_t mrp = rpos + static_cast<int64_t>(mm_pos[m]) * step;
+                            g.vote(mrp, static_cast<uint8_t>(anc.rc ? (mm_qb[m] ^ 3u) : mm_qb[m]));
+                            prev_p = static_cast<uint32_t>(mm_pos[m]) + 1u;
+                            int has_lowq_rem = (last_lowq > static_cast<int>(mm_pos[m])) ? 1 : 0;
+                            bm_sage_more[std::min(m, 3)][has_lowq_rem].encode(rc, (m + 1 < nmm) ? 1 : 0, 5);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             for (uint32_t j = 0; j < L; ++j) {
                 if (j > 0) {
                     pbin_acc += 8;
                     while (__builtin_expect(pbin_acc >= eff_L, 0)) { pbin_acc -= eff_L; if (pbin < 7) ++pbin; }
                 }
+                int qb4 = q ? qual_bin4(q[j]) : 3;
                 int qb = base_to_2b(s[j]);
                 if (__builtin_expect(qb < 0, 0)) {
-                    bm_non_acgt.encode(rc, 1, 5);
+                    bm_non_acgt[qb4].encode(rc, 1, 5);
                     bt_raw.encode(rc, s[j], 5);
                     rpos += step; streak = 0;
                     continue;
                 }
-                bm_non_acgt.encode(rc, 0, 5);
+                bm_non_acgt[qb4].encode(rc, 0, 5);
 
                 if (__builtin_expect(is_long && mm_win >= 2 && j + K <= L, 0)) {
                     auto loc = g.find_local(s, L, j, rpos, anc.rc);
@@ -620,7 +738,7 @@ struct RefPanGraphCodec {
                 int rb = in_b ? (gseq[rpos] ^ rc_xor) : 0;
                 int mbin = (streak == 0) ? 0 : (streak < 4 ? 1 : (streak < 16 ? 2 : 3));
                 bool is_m = (qb == rb);
-                bm_match[mbin][pbin].encode(rc, is_m ? 1 : 0, 5);
+                bm_match[mbin][pbin][qb4].encode(rc, is_m ? 1 : 0, 5);
 
                 if (is_m) {
                     streak++; mm_win = 0; prev_b = qb; rpos += step;
@@ -684,37 +802,50 @@ struct RefPanGraphCodec {
         const std::vector<uint32_t>& lengths,
         const std::string& ref_graph,
         std::vector<uint8_t>& dna_out,
-        std::atomic<uint32_t>* ready_reads = nullptr)
+        std::atomic<uint32_t>* ready_reads = nullptr,
+        const uint8_t* qual_flat = nullptr,
+        const std::atomic<uint32_t>* qual_ready = nullptr,
+        const uint8_t* is_mate_r2 = nullptr)
     {
         uint64_t total_bases = 0;
         for (uint32_t l : lengths) total_bases += l;
-        dna_out.resize(total_bases);
+        if (dna_out.size() != total_bases) dna_out.resize(total_bases);
 
         LiveGraph g;
         g.init(ref_graph, false); // ZERO hash table on decoder!
 
-        BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
-        BitModel bm_match[4][8];
+        BitModel bm_mapped, bm_strand, bm_near_pos;
+        BitModel bm_pe_opp_strand, bm_pe_near_pos;
+        BitModel bm_non_acgt[4];
+        BitModel bm_sage_fast[4], bm_sage_exact[4], bm_sage_more[4][2];
+        BitModel bm_match[4][8][4];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
         std::vector<Model4> m_unmapped(65536);
         BitTreeModel<8> bt_raw;
-        CleanIntCoder delta_coder, pos_delta_coder;
+        CleanIntCoder delta_coder, pos_delta_coder, pe_ins_coder, mm_gap_coder;
 
         int64_t prev_mapped_pos = 0;
+        bool prev_was_mapped = false;
+        bool prev_rc = false;
+        int64_t ema_ins = 300;
+        bool has_ins = false;
         uint64_t base_off = 0;
         std::vector<uint8_t> nov;
 
         for (size_t ri = 0; ri < lengths.size(); ++ri) {
+            if (qual_flat) wait_qual_read(qual_ready, static_cast<uint32_t>(ri));
             uint32_t L = lengths[ri];
             uint8_t* dst = dna_out.data() + base_off;
+            const uint8_t* q = qual_flat ? (qual_flat + base_off) : nullptr;
 
             if (!bm_mapped.decode(rd, 5)) {
                 uint32_t ctx = 0;
                 nov.assign(L, 0);
                 for (uint32_t j = 0; j < L; ++j) {
-                    if (bm_non_acgt.decode(rd, 5)) {
+                    int qb4 = q ? qual_bin4(q[j]) : 3;
+                    if (bm_non_acgt[qb4].decode(rd, 5)) {
                         dst[j] = static_cast<uint8_t>(bt_raw.decode(rd, 5));
                     } else {
                         int b = m_unmapped[ctx & 65535].decode(rd);
@@ -725,24 +856,48 @@ struct RefPanGraphCodec {
                 }
                 g.append_novel(nov.data(), L, false);
                 base_off += L;
+                prev_was_mapped = false;
                 if (ready_reads) ready_reads->store(static_cast<uint32_t>(ri + 1), std::memory_order_release);
                 continue;
             }
 
-            bool st_rc = bm_strand.decode(rd, 5) != 0;
+            bool st_rc = false;
             int64_t start_pos = 0;
-            if (bm_near_pos.decode(rd, 5)) {
-                uint64_t zz = pos_delta_coder.decode_int(rd);
-                int64_t dp = (zz & 1) ? -static_cast<int64_t>((zz + 1) >> 1) : static_cast<int64_t>(zz >> 1);
-                start_pos = prev_mapped_pos + dp;
+            bool is_pe = (is_mate_r2 != nullptr && is_mate_r2[ri] != 0 && prev_was_mapped);
+            if (is_pe) {
+                bool opp = bm_pe_opp_strand.decode(rd, 5) != 0;
+                st_rc = opp ? (!prev_rc) : prev_rc;
+                if (bm_pe_near_pos.decode(rd, 5)) {
+                    uint64_t zz = pe_ins_coder.decode_int(rd);
+                    int64_t d_ins = (zz & 1) ? -static_cast<int64_t>((zz + 1) >> 1) : static_cast<int64_t>(zz >> 1);
+                    int64_t ins = ema_ins + d_ins;
+                    start_pos = prev_rc ? (prev_mapped_pos - ins) : (prev_mapped_pos + ins);
+                    ema_ins = has_ins ? (ema_ins + ((ins - ema_ins) >> 4)) : ins;
+                    has_ins = true;
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = 0;
+                    for (int b = pbits - 1; b >= 0; --b) u = (u << 1) | rd.decode_bit(2048);
+                    start_pos = static_cast<int64_t>(u);
+                }
             } else {
-                int pbits = 1;
-                while ((1ULL << pbits) < g.seq.size()) ++pbits;
-                uint64_t u = 0;
-                for (int b = pbits - 1; b >= 0; --b) u = (u << 1) | rd.decode_bit(2048);
-                start_pos = static_cast<int64_t>(u);
+                st_rc = bm_strand.decode(rd, 5) != 0;
+                if (bm_near_pos.decode(rd, 5)) {
+                    uint64_t zz = pos_delta_coder.decode_int(rd);
+                    int64_t dp = (zz & 1) ? -static_cast<int64_t>((zz + 1) >> 1) : static_cast<int64_t>(zz >> 1);
+                    start_pos = prev_mapped_pos + dp;
+                } else {
+                    int pbits = 1;
+                    while ((1ULL << pbits) < g.seq.size()) ++pbits;
+                    uint64_t u = 0;
+                    for (int b = pbits - 1; b >= 0; --b) u = (u << 1) | rd.decode_bit(2048);
+                    start_pos = static_cast<int64_t>(u);
+                }
             }
             prev_mapped_pos = start_pos;
+            prev_rc = st_rc;
+            prev_was_mapped = true;
 
             int64_t rpos = start_pos;
             int step = st_rc ? -1 : 1;
@@ -756,12 +911,58 @@ struct RefPanGraphCodec {
             uint32_t pbin_acc = 0;
             if (rpos >= 0 && rpos < gsz) __builtin_prefetch(gseq + rpos, 0, 1);
 
+            if (!is_long && L > 0) {
+                int min_qb = 3;
+                int last_lowq = -1;
+                if (q) {
+                    for (uint32_t j = 0; j < L; ++j) {
+                        int qb4 = qual_bin4(q[j]);
+                        if (qb4 < min_qb) min_qb = qb4;
+                        if (qb4 <= 1) last_lowq = static_cast<int>(j);
+                    }
+                }
+                if (__builtin_expect(bm_sage_fast[min_qb].decode(rd, 5) != 0, 1)) {
+                    // Bulk-copy read directly from reference (zero per-base range coding!)
+                    if (!st_rc) {
+                        const uint8_t* gp = gseq + rpos;
+                        for (uint32_t j = 0; j < L; ++j) dst[j] = b2c(gp[j]);
+                    } else {
+                        const uint8_t* gp = gseq + rpos;
+                        for (uint32_t j = 0; j < L; ++j) dst[j] = b2c(gp[-static_cast<int64_t>(j)] ^ 3u);
+                    }
+                    if (!bm_sage_exact[min_qb].decode(rd, 5)) {
+                        uint32_t prev_p = 0;
+                        int m = 0;
+                        while (true) {
+                            uint32_t gap = static_cast<uint32_t>(mm_gap_coder.decode_int(rd));
+                            uint32_t j = prev_p + gap;
+                            int rb = gseq[rpos + static_cast<int64_t>(j) * step] ^ rc_xor;
+                            int pb = (j == 0) ? 0 : base_to_2b(dst[j - 1]);
+                            int sym = m_sub[rb][pb].decode(rd);
+                            int qb = (sym >= rb) ? (sym + 1) : sym;
+                            dst[j] = b2c(qb);
+                            g.vote(rpos + static_cast<int64_t>(j) * step, static_cast<uint8_t>(st_rc ? (qb ^ 3u) : qb));
+                            prev_p = j + 1u;
+                            int has_lowq_rem = (last_lowq > static_cast<int>(j)) ? 1 : 0;
+                            if (!bm_sage_more[std::min(m, 3)][has_lowq_rem].decode(rd, 5)) break;
+                            ++m;
+                        }
+                    }
+                    base_off += L;
+                    if (ready_reads && (((ri + 1) & 31u) == 0 || ri + 1 == lengths.size())) {
+                        ready_reads->store(static_cast<uint32_t>(ri + 1), std::memory_order_release);
+                    }
+                    continue;
+                }
+            }
+
             for (uint32_t j = 0; j < L; ++j) {
                 if (j > 0) {
                     pbin_acc += 8;
                     while (__builtin_expect(pbin_acc >= eff_L, 0)) { pbin_acc -= eff_L; if (pbin < 7) ++pbin; }
                 }
-                if (__builtin_expect(bm_non_acgt.decode(rd, 5) != 0, 0)) {
+                int qb4 = q ? qual_bin4(q[j]) : 3;
+                if (__builtin_expect(bm_non_acgt[qb4].decode(rd, 5) != 0, 0)) {
                     dst[j] = static_cast<uint8_t>(bt_raw.decode(rd, 5));
                     rpos += step; streak = 0;
                     continue;
@@ -779,7 +980,7 @@ struct RefPanGraphCodec {
                 int rb = in_b ? (gseq[rpos] ^ rc_xor) : 0;
                 int mbin = (streak == 0) ? 0 : (streak < 4 ? 1 : (streak < 16 ? 2 : 3));
                 int qb;
-                if (__builtin_expect(bm_match[mbin][pbin].decode(rd, 5) != 0, 1)) {
+                if (__builtin_expect(bm_match[mbin][pbin][qb4].decode(rd, 5) != 0, 1)) {
                     qb = rb; streak++; mm_win = 0; prev_b = qb; rpos += step;
                 } else {
                     streak = 0;
