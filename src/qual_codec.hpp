@@ -623,10 +623,10 @@ struct QualCodec {
     static inline void compute_short_ctx(
         int q1, int q2, int q3, int mode_id, uint32_t run_len, int ewma_d,
         uint32_t p, uint32_t t35, uint32_t t65, uint32_t t85,
-        int r_prior4, int r_prior2,
+        int r_prior4, int /*r_prior2*/,
         uint32_t& out_cctx, uint32_t& out_fctx)
     {
-        constexpr int sub_cnt = (SUB_MODE == 0) ? 1024 : ((SUB_MODE == 1) ? 512 : 64);
+        constexpr int sub_cnt = (SUB_MODE == 0) ? 512 : ((SUB_MODE == 1) ? 256 : 64);
         int q2d = q2_detail16(q1, q2, q3, mode_id, run_len, p);
         int pb8 = pos_bin8_fast(p, t35, t65, t85);
         out_cctx = static_cast<uint32_t>(q1 * 16 + q2d);
@@ -634,11 +634,11 @@ struct QualCodec {
         if constexpr (SUB_MODE == 0) {
             int rb = (run_len == 0) ? 0 : ((run_len < 3) ? 1 : ((run_len < 10) ? 2 : 3));
             if (p == 0) sub = static_cast<uint32_t>(r_prior4);
-            else sub = static_cast<uint32_t>((r_prior2 << 9) | ((q2 & 3) << 7) | ((q3 & 3) << 5) | (rb << 3) | pb8);
+            else sub = static_cast<uint32_t>(((q2 & 3) << 7) | ((q3 & 3) << 5) | (rb << 3) | pb8);
         } else if constexpr (SUB_MODE == 1) {
             int vol = (ewma_d >= 16) ? 1 : 0;
-            if (p == 0) sub = static_cast<uint32_t>((15u << 5) | r_prior4);
-            else sub = static_cast<uint32_t>((q2d << 5) | (pb8 << 2) | (vol << 1) | r_prior2);
+            if (p == 0) sub = static_cast<uint32_t>((15u << 4) | r_prior4);
+            else sub = static_cast<uint32_t>((q2d << 4) | (pb8 << 1) | vol);
         } else {
             sub = static_cast<uint32_t>(((q2d >> 1) << 3) | pb8);
         }
@@ -899,7 +899,7 @@ struct QualCodec {
         cdf_N.init(q_alpha, 2, 16, 4096, false);
 
         if (!long_mode) {
-            int sub_cnt = (q_alpha <= 8) ? 1024 : ((q_alpha <= 56) ? 512 : 64);
+            int sub_cnt = (q_alpha <= 8) ? 512 : ((q_alpha <= 56) ? 256 : 64);
             uint16_t stepO1 = (q_alpha <= 8) ? 24 : 12;
             uint16_t stepF  = (q_alpha <= 8) ? 20 : ((q_alpha <= 48) ? 10 : 8);
             uint16_t maxT   = (q_alpha <= 8) ? 4096 : 8192;
@@ -908,8 +908,8 @@ struct QualCodec {
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
             const uint16_t* sk = (spatial_keys && spatial_keys->size() == records.size()) ? spatial_keys->data() : nullptr;
-            if (sub_cnt == 1024)     encode_short_impl<0>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
-            else if (sub_cnt == 512) encode_short_impl<1>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
+            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
+            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
             else                     encode_short_impl<2>(rc, raw_data, records, sk, char_to_id, q_alpha, mode_id);
             return;
         }
@@ -1156,7 +1156,7 @@ struct QualCodec {
         cdf_N.init(q_alpha, 2, 16, 4096, false);
 
         if (!long_mode) {
-            int sub_cnt = (q_alpha <= 8) ? 1024 : ((q_alpha <= 56) ? 512 : 64);
+            int sub_cnt = (q_alpha <= 8) ? 512 : ((q_alpha <= 56) ? 256 : 64);
             uint16_t stepO1 = (q_alpha <= 8) ? 24 : 12;
             uint16_t stepF  = (q_alpha <= 8) ? 20 : ((q_alpha <= 48) ? 10 : 8);
             uint16_t maxT   = (q_alpha <= 8) ? 4096 : 8192;
@@ -1165,8 +1165,8 @@ struct QualCodec {
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
             const uint16_t* sk = (spatial_keys && spatial_keys->size() == lengths.size()) ? spatial_keys->data() : nullptr;
-            if (sub_cnt == 1024)     decode_short_impl<0>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else if (sub_cnt == 512) decode_short_impl<1>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
             else                     decode_short_impl<2>(rc, lengths, seqs, sk, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
             return;
         }
