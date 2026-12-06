@@ -101,6 +101,8 @@ struct DnaCodec {
     std::vector<Count4> o11;
     std::vector<CompactBucket> htab;
     uint32_t hash_mask = 0;
+    std::vector<CompactBucket> strobe_htab;
+    uint32_t strobe_mask = 0;
 
     uint32_t kt_scale[5][260]{};
 
@@ -110,6 +112,7 @@ struct DnaCodec {
 
     BitModel use_anchor_bm[10];
     BitModel slot_bm[8];
+    BitModel strobe_slot_bm[4];
     BitModel anchor_match_bm[64];
     Model3 sub_model[16];
     Model3 err_type_model[4];
@@ -144,6 +147,7 @@ struct DnaCodec {
             for (auto& m : is_N_bm) m = BitModel{};
             for (auto& m : use_anchor_bm) m = BitModel{};
             for (auto& m : slot_bm) m = BitModel{};
+            for (auto& m : strobe_slot_bm) m = BitModel{};
             for (auto& m : anchor_match_bm) m = BitModel{};
             for (auto& m : sub_model) m = Model3{};
             for (auto& m : err_type_model) m = Model3{};
@@ -162,6 +166,23 @@ struct DnaCodec {
         htab.resize(1u << bits);
         std::fill(htab.begin(), htab.end(), CompactBucket{});
         hash_mask = (1u << bits) - 1u;
+    }
+
+    void init_strobe_table(uint64_t total_bases) {
+        uint64_t est_inserts = total_bases / 4 + 4096;
+        uint64_t target_buckets = est_inserts / 3;
+        uint32_t bits = 16;
+        while ((1ULL << bits) < target_buckets && bits < 19u) ++bits;
+        strobe_htab.resize(1u << bits);
+        std::fill(strobe_htab.begin(), strobe_htab.end(), CompactBucket{});
+        strobe_mask = (1u << bits) - 1u;
+    }
+
+    inline void insert_strobe_htab(uint32_t h, uint32_t hist_pos, uint32_t is_rc,
+                                   const uint8_t* hptr = nullptr, size_t hcap = 0) {
+        auto& bkt = strobe_htab[h & strobe_mask];
+        uint16_t tg = static_cast<uint16_t>(h >> 16);
+        insert_bucket_known_hit(bkt, tg, hist_pos, is_rc, match_bucket_tags(bkt, tg), hptr, hcap);
     }
 
     static inline uint32_t hash_kmer(uint32_t kmer) {
@@ -1230,6 +1251,18 @@ struct DnaCodec {
         uint32_t cur_is_rc_val = 0;
         bool cur_h_valid = false;
         bool pending_insert = false;
+
+        // Consecutive-syncmer 2-strobe state for long reads (rlen >= 300)
+        uint16_t prev_sync_f = 0;
+        uint16_t prev_sync_r = 0;
+        size_t   prev_sync_pos = 0;
+        bool     prev_sync_valid = false;
+        uint32_t strobe_hf = 0;
+        uint32_t strobe_hr = 0;
+        uint32_t strobe_fpos = 0;
+        uint32_t strobe_rpos = 0;
+        bool     strobe_valid = false;
+        bool     strobe_pending_ins = false;
     };
 
     static inline int score_exact_raw(
@@ -1289,9 +1322,12 @@ struct DnaCodec {
 
         std::vector<size_t> hist_off(nreads + 1);
         hist_off[0] = 1;
+        bool has_long = false;
         for (uint32_t i = 0; i < nreads; ++i) {
             hist_off[i + 1] = hist_off[i] + records[i].seq.len + 1;
+            if (records[i].seq.len >= 300) has_long = true;
         }
+        if (has_long) init_strobe_table(total_bases);
 
         const uint64_t avg_len = nreads ? (total_bases / nreads) : 0;
         const uint32_t chunk_sz = (avg_len < 300 && nreads >= 256) ? 16u : 1u;
@@ -1301,6 +1337,7 @@ struct DnaCodec {
         std::array<std::array<BitModel, 64>, LANES> lane_anchor_bm{};
         std::array<std::array<Model3, 4>, LANES> lane_err_type{};
         std::array<std::array<BitModel, 10>, LANES> lane_use_anchor{};
+        std::array<std::array<BitModel, 5>, LANES> lane_use_strobe{};
         std::array<std::array<Count4, 16>, LANES> lane_o2{};
         uint32_t next_ri = 0;
         int live = 0;
@@ -1366,6 +1403,11 @@ struct DnaCodec {
                         insert_htab(L.cur_h, L.cur_ins_pos, L.cur_is_rc_val, hptr, hcap);
                         L.pending_insert = false;
                     }
+                    if (L.strobe_pending_ins) {
+                        insert_strobe_htab(L.strobe_hf, L.strobe_fpos, 0u, hptr, hcap);
+                        if (L.strobe_rpos > 0) insert_strobe_htab(L.strobe_hr, L.strobe_rpos, 1u, hptr, hcap);
+                        L.strobe_pending_ins = false;
+                    }
                 };
 
                 bool skipped = false;
@@ -1377,6 +1419,7 @@ struct DnaCodec {
                         flush_pending();
                         ext_byte_model.encode(rc, raw_c, 5);
                         L.valid_k = 0; L.active = false; L.prev_was_N = 0; L.cur_h_valid = false;
+                        L.prev_sync_valid = false; L.strobe_valid = false;
                         skipped = true;
                     }
                 }
@@ -1389,6 +1432,7 @@ struct DnaCodec {
                         if (__builtin_expect(is_n != 0, 0)) {
                             flush_pending();
                             L.valid_k = 0; L.active = false; L.cur_h_valid = false;
+                            L.prev_sync_valid = false; L.strobe_valid = false;
                             skipped = true;
                         }
                     }
@@ -1477,6 +1521,70 @@ struct DnaCodec {
                             }
                         }
                     }
+                    if (long_read && !L.active && L.strobe_valid && p + 4 <= rlen) {
+                        auto& sbkt = strobe_htab[L.strobe_hf & strobe_mask];
+                        uint16_t stg = static_cast<uint16_t>(L.strobe_hf >> 16);
+                        uint32_t s_orig_hit = match_bucket_tags(sbkt, stg);
+                        uint32_t shit = s_orig_hit;
+                        if (shit != 0) {
+                            int64_t c_pos[CompactBucket::SLOTS];
+                            int c_dir[CompactBucket::SLOTS], c_xor[CompactBucket::SLOTS];
+                            int ncand = 0;
+                            while (shit != 0) {
+                                int s = __builtin_ctz(shit) >> 1;
+                                shit &= ~(3u << (2 * s));
+                                uint32_t stored_p = sbkt.ps[s] >> 1;
+                                uint32_t stored_rc = sbkt.ps[s] & 1u;
+                                if (stored_p < L.hist_base || stored_p >= L.hist_base + rlen || stored_p + 32 < cur_hpos) {
+                                    int64_t rp = static_cast<int64_t>(stored_p);
+                                    int rd = stored_rc ? -1 : 1;
+                                    int rx = stored_rc ? 3 : 0;
+                                    int64_t rp3 = rp + 3 * rd;
+                                    if (rp > 0 && rp < static_cast<int64_t>(hcap) &&
+                                        rp3 > 0 && rp3 < static_cast<int64_t>(hcap) &&
+                                        hptr[rp] < 4 && hptr[rp + rd] < 4 && hptr[rp + 2 * rd] < 4 && hptr[rp3] < 4) {
+                                        c_pos[ncand] = rp;
+                                        c_dir[ncand] = rd;
+                                        c_xor[ncand] = rx;
+                                        ++ncand;
+                                    }
+                                }
+                            }
+                            if (ncand > 0) {
+                                int best = -1;
+                                int best_score = 0;
+                                for (int ci = 0; ci < ncand; ++ci) {
+                                    int sc = score_long_candidate_raw(L.seq, p, rlen, hptr, hcap, c_pos[ci], c_dir[ci], c_xor[ci]);
+                                    if (sc > best_score) {
+                                        best_score = sc;
+                                        best = ci;
+                                    }
+                                }
+                                if (best >= 0) {
+                                    lane_use_strobe[k][ncand - 1].encode(rc, 1, 5);
+                                    for (int ci = 0; ci < ncand - 1; ++ci) {
+                                        int is_this = (best == ci) ? 1 : 0;
+                                        strobe_slot_bm[ci].encode(rc, is_this, 5);
+                                        if (is_this) break;
+                                    }
+                                    L.active = true;
+                                    L.ref_pos = c_pos[best];
+                                    L.ref_dir = c_dir[best];
+                                    L.ref_xor = c_xor[best];
+                                    L.streak = 0;
+                                    L.err_win = 0;
+                                } else {
+                                    lane_use_strobe[k][ncand - 1].encode(rc, 0, 5);
+                                }
+                            }
+                        }
+                        if (L.strobe_pending_ins) {
+                            insert_bucket_known_hit(sbkt, stg, L.strobe_fpos, 0u, s_orig_hit, hptr, hcap);
+                            if (L.strobe_rpos > 0) insert_strobe_htab(L.strobe_hr, L.strobe_rpos, 1u, hptr, hcap);
+                            L.strobe_pending_ins = false;
+                        }
+                    }
+                    L.strobe_valid = false;
                     flush_pending();
 
                     uint32_t new_rc_kmer = (L.rc_kmer >> 2) | (static_cast<uint32_t>(code ^ 3u) << (2 * (K - 1)));
@@ -1570,6 +1678,34 @@ struct DnaCodec {
                         L.cur_h_valid = false;
                         L.pending_insert = false;
                     }
+                    if (long_read && L.valid_k >= 7) {
+                        uint16_t k7_f = static_cast<uint16_t>(L.fwd_kmer & 0x3FFFu);
+                        uint16_t k7_r = static_cast<uint16_t>(L.rc_kmer >> 12);
+                        uint32_t c7 = (k7_f <= k7_r) ? k7_f : k7_r;
+                        if ((hash_kmer(c7) & 7u) == 0u) {
+                            if (L.prev_sync_valid) {
+                                size_t gap = cur_hpos - L.prev_sync_pos;
+                                if (gap >= 4 && gap <= 32) {
+                                    uint32_t fwd_st = (static_cast<uint32_t>(L.prev_sync_f) << 14) | k7_f;
+                                    uint32_t rc_st  = (static_cast<uint32_t>(k7_r) << 14) | L.prev_sync_r;
+                                    L.strobe_hf = hash_kmer(fwd_st);
+                                    L.strobe_hr = hash_kmer(rc_st);
+                                    L.strobe_fpos = static_cast<uint32_t>(cur_hpos + 1);
+                                    L.strobe_rpos = (L.prev_sync_pos >= L.hist_base + 7)
+                                        ? static_cast<uint32_t>(L.prev_sync_pos - 7) : 0u;
+                                    L.strobe_valid = true;
+                                    L.strobe_pending_ins = true;
+                                    if (!next_active) {
+                                        __builtin_prefetch(&strobe_htab[L.strobe_hf & strobe_mask], 1, 1);
+                                    }
+                                }
+                            }
+                            L.prev_sync_f = k7_f;
+                            L.prev_sync_r = k7_r;
+                            L.prev_sync_pos = cur_hpos;
+                            L.prev_sync_valid = true;
+                        }
+                    }
                 }
 
                 if (++L.p >= rlen) {
@@ -1600,10 +1736,13 @@ struct DnaCodec {
         std::vector<uint64_t> seq_off(nreads + 1);
         hist_off[0] = 1;
         seq_off[0] = 0;
+        bool has_long = false;
         for (uint32_t i = 0; i < nreads; ++i) {
             hist_off[i + 1] = hist_off[i] + lengths[i] + 1;
             seq_off[i + 1] = seq_off[i] + lengths[i];
+            if (lengths[i] >= 300) has_long = true;
         }
+        if (has_long) init_strobe_table(total_bases);
 
         const uint64_t avg_len = nreads ? (total_bases / nreads) : 0;
         const uint32_t chunk_sz = (avg_len < 300 && nreads >= 256) ? 16u : 1u;
@@ -1614,6 +1753,7 @@ struct DnaCodec {
         std::array<std::array<BitModel, 64>, LANES> lane_anchor_bm{};
         std::array<std::array<Model3, 4>, LANES> lane_err_type{};
         std::array<std::array<BitModel, 10>, LANES> lane_use_anchor{};
+        std::array<std::array<BitModel, 5>, LANES> lane_use_strobe{};
         std::array<std::array<Count4, 16>, LANES> lane_o2{};
         uint32_t next_ri = 0;
         int live = 0;
@@ -1678,6 +1818,11 @@ struct DnaCodec {
                         insert_htab(L.cur_h, L.cur_ins_pos, L.cur_is_rc_val, hptr, hcap);
                         L.pending_insert = false;
                     }
+                    if (L.strobe_pending_ins) {
+                        insert_strobe_htab(L.strobe_hf, L.strobe_fpos, 0u, hptr, hcap);
+                        if (L.strobe_rpos > 0) insert_strobe_htab(L.strobe_hr, L.strobe_rpos, 1u, hptr, hcap);
+                        L.strobe_pending_ins = false;
+                    }
                 };
 
                 bool skipped = false;
@@ -1688,6 +1833,7 @@ struct DnaCodec {
                         flush_pending();
                         L.out_seq[p] = static_cast<uint8_t>(ext_byte_model.decode(rc, 5));
                         L.valid_k = 0; L.active = false; L.prev_was_N = 0; L.cur_h_valid = false;
+                        L.prev_sync_valid = false; L.strobe_valid = false;
                         skipped = true;
                     }
                 }
@@ -1700,6 +1846,7 @@ struct DnaCodec {
                             flush_pending();
                             L.out_seq[p] = 'N';
                             L.valid_k = 0; L.active = false; L.cur_h_valid = false;
+                            L.prev_sync_valid = false; L.strobe_valid = false;
                             skipped = true;
                         }
                     }
@@ -1776,6 +1923,60 @@ struct DnaCodec {
                             }
                         }
                     }
+                    if (long_read && !L.active && L.strobe_valid && p + 4 <= rlen) {
+                        auto& sbkt = strobe_htab[L.strobe_hf & strobe_mask];
+                        uint16_t stg = static_cast<uint16_t>(L.strobe_hf >> 16);
+                        uint32_t s_orig_hit = match_bucket_tags(sbkt, stg);
+                        uint32_t shit = s_orig_hit;
+                        if (shit != 0) {
+                            int64_t c_pos[CompactBucket::SLOTS];
+                            int c_dir[CompactBucket::SLOTS], c_xor[CompactBucket::SLOTS];
+                            int ncand = 0;
+                            while (shit != 0) {
+                                int s = __builtin_ctz(shit) >> 1;
+                                shit &= ~(3u << (2 * s));
+                                uint32_t stored_p = sbkt.ps[s] >> 1;
+                                uint32_t stored_rc = sbkt.ps[s] & 1u;
+                                if (stored_p < L.hist_base || stored_p >= L.hist_base + rlen || stored_p + 32 < cur_hpos) {
+                                    int64_t rp = static_cast<int64_t>(stored_p);
+                                    int rd = stored_rc ? -1 : 1;
+                                    int rx = stored_rc ? 3 : 0;
+                                    int64_t rp3 = rp + 3 * rd;
+                                    if (rp > 0 && rp < static_cast<int64_t>(hcap) &&
+                                        rp3 > 0 && rp3 < static_cast<int64_t>(hcap) &&
+                                        hptr[rp] < 4 && hptr[rp + rd] < 4 && hptr[rp + 2 * rd] < 4 && hptr[rp3] < 4) {
+                                        c_pos[ncand] = rp;
+                                        c_dir[ncand] = rd;
+                                        c_xor[ncand] = rx;
+                                        ++ncand;
+                                    }
+                                }
+                            }
+                            if (ncand > 0) {
+                                if (lane_use_strobe[k][ncand - 1].decode(rc, 5)) {
+                                    int chosen = ncand - 1;
+                                    for (int ci = 0; ci < ncand - 1; ++ci) {
+                                        if (strobe_slot_bm[ci].decode(rc, 5)) {
+                                            chosen = ci;
+                                            break;
+                                        }
+                                    }
+                                    L.active = true;
+                                    L.ref_pos = c_pos[chosen];
+                                    L.ref_dir = c_dir[chosen];
+                                    L.ref_xor = c_xor[chosen];
+                                    L.streak = 0;
+                                    L.err_win = 0;
+                                }
+                            }
+                        }
+                        if (L.strobe_pending_ins) {
+                            insert_bucket_known_hit(sbkt, stg, L.strobe_fpos, 0u, s_orig_hit, hptr, hcap);
+                            if (L.strobe_rpos > 0) insert_strobe_htab(L.strobe_hr, L.strobe_rpos, 1u, hptr, hcap);
+                            L.strobe_pending_ins = false;
+                        }
+                    }
+                    L.strobe_valid = false;
                     flush_pending();
 
                     bool anchor_matched = false;
@@ -1852,6 +2053,34 @@ struct DnaCodec {
                     } else {
                         L.cur_h_valid = false;
                         L.pending_insert = false;
+                    }
+                    if (long_read && L.valid_k >= 7) {
+                        uint16_t k7_f = static_cast<uint16_t>(L.fwd_kmer & 0x3FFFu);
+                        uint16_t k7_r = static_cast<uint16_t>(L.rc_kmer >> 12);
+                        uint32_t c7 = (k7_f <= k7_r) ? k7_f : k7_r;
+                        if ((hash_kmer(c7) & 7u) == 0u) {
+                            if (L.prev_sync_valid) {
+                                size_t gap = cur_hpos - L.prev_sync_pos;
+                                if (gap >= 4 && gap <= 32) {
+                                    uint32_t fwd_st = (static_cast<uint32_t>(L.prev_sync_f) << 14) | k7_f;
+                                    uint32_t rc_st  = (static_cast<uint32_t>(k7_r) << 14) | L.prev_sync_r;
+                                    L.strobe_hf = hash_kmer(fwd_st);
+                                    L.strobe_hr = hash_kmer(rc_st);
+                                    L.strobe_fpos = static_cast<uint32_t>(cur_hpos + 1);
+                                    L.strobe_rpos = (L.prev_sync_pos >= L.hist_base + 7)
+                                        ? static_cast<uint32_t>(L.prev_sync_pos - 7) : 0u;
+                                    L.strobe_valid = true;
+                                    L.strobe_pending_ins = true;
+                                    if (!next_active) {
+                                        __builtin_prefetch(&strobe_htab[L.strobe_hf & strobe_mask], 1, 1);
+                                    }
+                                }
+                            }
+                            L.prev_sync_f = k7_f;
+                            L.prev_sync_r = k7_r;
+                            L.prev_sync_pos = cur_hpos;
+                            L.prev_sync_valid = true;
+                        }
                     }
                 }
 
