@@ -522,13 +522,14 @@ struct RefPanGraphCodec {
         else          g.init(ref_graph, true);
 
         BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
+        BitModel bm_sage_fast, bm_sage_exact, bm_sage_more[4];
         BitModel bm_match[4][8];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
         std::vector<Model4> m_unmapped(65536);
         BitTreeModel<8> bt_raw;
-        CleanIntCoder delta_coder, pos_delta_coder;
+        CleanIntCoder delta_coder, pos_delta_coder, mm_gap_coder;
 
         int64_t prev_mapped_pos = 0;
         std::vector<uint8_t> nov;
@@ -586,6 +587,50 @@ struct RefPanGraphCodec {
             int pbin = 0;
             uint32_t pbin_acc = 0;
             if (rpos >= 0 && rpos < gsz) __builtin_prefetch(gseq + rpos, 0, 1);
+
+            // SAGe-style streaming fast path for short mapped reads: 1 bit for exact matches, gap-coded mismatches!
+            if (!is_long && L > 0) {
+                int64_t end_rp = rpos + static_cast<int64_t>(L - 1) * step;
+                bool clean = (rpos >= 0 && rpos < gsz && end_rp >= 0 && end_rp < gsz);
+                uint16_t mm_pos[16];
+                uint8_t mm_qb[16], mm_rb[16], mm_pb[16];
+                int nmm = 0;
+                if (clean) {
+                    int pb = 0;
+                    for (uint32_t j = 0; j < L; ++j) {
+                        int qb = base_to_2b(s[j]);
+                        if (__builtin_expect(qb < 0, 0)) { clean = false; break; }
+                        int rb = gseq[rpos + static_cast<int64_t>(j) * step] ^ rc_xor;
+                        if (__builtin_expect(qb != rb, 0)) {
+                            if (nmm >= 16) { clean = false; break; }
+                            mm_pos[nmm] = static_cast<uint16_t>(j);
+                            mm_qb[nmm] = static_cast<uint8_t>(qb);
+                            mm_rb[nmm] = static_cast<uint8_t>(rb);
+                            mm_pb[nmm] = static_cast<uint8_t>(pb);
+                            ++nmm;
+                        }
+                        pb = qb;
+                    }
+                }
+                bm_sage_fast.encode(rc, clean ? 1 : 0, 5);
+                if (__builtin_expect(clean, 1)) {
+                    bm_sage_exact.encode(rc, (nmm == 0) ? 1 : 0, 5);
+                    if (nmm > 0) {
+                        uint32_t prev_p = 0;
+                        for (int m = 0; m < nmm; ++m) {
+                            uint32_t gap = static_cast<uint32_t>(mm_pos[m]) - prev_p;
+                            mm_gap_coder.encode_int(rc, gap);
+                            int sym = (mm_qb[m] > mm_rb[m]) ? (mm_qb[m] - 1) : mm_qb[m];
+                            m_sub[mm_rb[m]][mm_pb[m]].encode(rc, sym);
+                            int64_t mrp = rpos + static_cast<int64_t>(mm_pos[m]) * step;
+                            g.vote(mrp, static_cast<uint8_t>(anc.rc ? (mm_qb[m] ^ 3u) : mm_qb[m]));
+                            prev_p = static_cast<uint32_t>(mm_pos[m]) + 1u;
+                            bm_sage_more[std::min(m, 3)].encode(rc, (m + 1 < nmm) ? 1 : 0, 5);
+                        }
+                    }
+                    continue;
+                }
+            }
 
             for (uint32_t j = 0; j < L; ++j) {
                 if (j > 0) {
@@ -694,13 +739,14 @@ struct RefPanGraphCodec {
         g.init(ref_graph, false); // ZERO hash table on decoder!
 
         BitModel bm_mapped, bm_strand, bm_non_acgt, bm_near_pos;
+        BitModel bm_sage_fast, bm_sage_exact, bm_sage_more[4];
         BitModel bm_match[4][8];
         BitModel bm_indel_try, bm_indel_dir, bm_indel_del_m;
         BitModel bm_reanchor;
         Model3 m_sub[4][4];
         std::vector<Model4> m_unmapped(65536);
         BitTreeModel<8> bt_raw;
-        CleanIntCoder delta_coder, pos_delta_coder;
+        CleanIntCoder delta_coder, pos_delta_coder, mm_gap_coder;
 
         int64_t prev_mapped_pos = 0;
         uint64_t base_off = 0;
@@ -755,6 +801,41 @@ struct RefPanGraphCodec {
             int pbin = 0;
             uint32_t pbin_acc = 0;
             if (rpos >= 0 && rpos < gsz) __builtin_prefetch(gseq + rpos, 0, 1);
+
+            if (!is_long && L > 0) {
+                if (__builtin_expect(bm_sage_fast.decode(rd, 5) != 0, 1)) {
+                    // Bulk-copy read directly from reference (zero per-base range coding!)
+                    if (!st_rc) {
+                        const uint8_t* gp = gseq + rpos;
+                        for (uint32_t j = 0; j < L; ++j) dst[j] = b2c(gp[j]);
+                    } else {
+                        const uint8_t* gp = gseq + rpos;
+                        for (uint32_t j = 0; j < L; ++j) dst[j] = b2c(gp[-static_cast<int64_t>(j)] ^ 3u);
+                    }
+                    if (!bm_sage_exact.decode(rd, 5)) {
+                        uint32_t prev_p = 0;
+                        int m = 0;
+                        while (true) {
+                            uint32_t gap = static_cast<uint32_t>(mm_gap_coder.decode_int(rd));
+                            uint32_t j = prev_p + gap;
+                            int rb = gseq[rpos + static_cast<int64_t>(j) * step] ^ rc_xor;
+                            int pb = (j == 0) ? 0 : base_to_2b(dst[j - 1]);
+                            int sym = m_sub[rb][pb].decode(rd);
+                            int qb = (sym >= rb) ? (sym + 1) : sym;
+                            dst[j] = b2c(qb);
+                            g.vote(rpos + static_cast<int64_t>(j) * step, static_cast<uint8_t>(st_rc ? (qb ^ 3u) : qb));
+                            prev_p = j + 1u;
+                            if (!bm_sage_more[std::min(m, 3)].decode(rd, 5)) break;
+                            ++m;
+                        }
+                    }
+                    base_off += L;
+                    if (ready_reads && (((ri + 1) & 31u) == 0 || ri + 1 == lengths.size())) {
+                        ready_reads->store(static_cast<uint32_t>(ri + 1), std::memory_order_release);
+                    }
+                    continue;
+                }
+            }
 
             for (uint32_t j = 0; j < L; ++j) {
                 if (j > 0) {
