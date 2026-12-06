@@ -308,12 +308,12 @@ struct PaqQualCodec {
         rc.encode_bit(2048, use_km ? 1 : 0);
         {
             FastCDFPool rc_pool;
-            rc_pool.init(num_cl, num_cl, 8, 2048, false);
+            rc_pool.init(num_cl, num_cl, 12, 5, false);
             int prev_rc = 0;
             for (size_t i = 0; i < N; ++i) {
                 uint16_t* cdf = rc_pool.ptr_of(prev_rc);
                 if (cdf[num_cl] == 0) cdf = rc_pool.init_laplace(prev_rc, prev_rc);
-                rc_pool.encode_cdf_only(rc, cdf, rclass[i]);
+                rc_pool.encode_cdf_only(rc, cdf, static_cast<uint32_t>(prev_rc), rclass[i]);
                 prev_rc = rclass[i];
             }
         }
@@ -475,12 +475,12 @@ struct PaqQualCodec {
         std::vector<int> rclass(N, 0);
         {
             FastCDFPool rc_pool;
-            rc_pool.init(num_cl, num_cl, 8, 2048, false);
+            rc_pool.init(num_cl, num_cl, 12, 5, false);
             int prev_rc = 0;
             for (size_t i = 0; i < N; ++i) {
                 uint16_t* cdf = rc_pool.ptr_of(prev_rc);
                 if (cdf[num_cl] == 0) cdf = rc_pool.init_laplace(prev_rc, prev_rc);
-                int c = rc_pool.decode_cdf_only(rd, cdf);
+                int c = rc_pool.decode_cdf_only_hint(rd, cdf, static_cast<uint32_t>(prev_rc), prev_rc);
                 rclass[i] = c;
                 prev_rc = c;
             }
