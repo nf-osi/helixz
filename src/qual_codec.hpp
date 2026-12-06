@@ -390,7 +390,8 @@ struct QualCodec {
     FastCDFPool cdf_B;
     FastCDFPool cdf_C;
     FastCDFPool cdf_N;
-    FastCDF rclass_cdf;
+    FastCDFPool cdf_Q2;
+    FastCDF rclass_cdf[8];
 
     uint16_t scale_lut[13][2060]{};
     int16_t log2_q8[2060]{};
@@ -407,7 +408,7 @@ struct QualCodec {
     };
 
     QualCodec() {
-        rclass_cdf.init(8, 16, 4096);
+        for (int i = 0; i < 8; ++i) rclass_cdf[i].init(8, 16, 4096);
         for (int wm = 1; wm <= 12; ++wm) {
             scale_lut[wm][0] = static_cast<uint16_t>(wm);
             for (int t = 1; t < 2060; ++t) {
@@ -422,6 +423,12 @@ struct QualCodec {
             double lp = std::log2(static_cast<double>(i) / 2048.0);
             log2_q8[i] = static_cast<int16_t>(std::clamp(static_cast<int>(std::round(lp * 256.0)), -2816, 0));
         }
+    }
+
+    static inline int len_bin8(uint32_t rlen) {
+        if (rlen < 512) return 0;
+        int lg = 31 - __builtin_clz(rlen);
+        return std::clamp(lg - 8, 0, 7);
     }
 
     static inline uint8_t base2(uint8_t c) { return BASE2_LUT[c]; }
@@ -637,7 +644,7 @@ struct QualCodec {
     void encode_short_impl(
         RangeEncoder& rc, const uint8_t* raw_data,
         const std::vector<FastqRecordView>& records,
-        const uint8_t* char_to_id, int q_alpha, int mode_id)
+        const uint8_t* char_to_id, int q_alpha, int mode_id, bool use_q2_lock)
     {
         for (const auto& rec : records) {
             const uint8_t* seq = raw_data + rec.seq.off;
@@ -648,6 +655,7 @@ struct QualCodec {
             const uint32_t t35 = (35u * eff_len + 99u) / 100u;
             const uint32_t t65 = (65u * eff_len + 99u) / 100u;
             const uint32_t t85 = (85u * eff_len + 99u) / 100u;
+            const uint32_t half_len = rlen >> 1;
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
             int ewma_d = 0;
@@ -659,6 +667,11 @@ struct QualCodec {
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
                     cdf_N.encode_cdf_only(rc, ncdf, q);
+                } else if (use_q2_lock && __builtin_expect(q1 == 0 && q2 == 0, 0)) {
+                    uint32_t q2ctx = ((p >= half_len) ? 2u : 0u) | ((run_len >= 4) ? 1u : 0u);
+                    uint16_t* q2cdf = cdf_Q2.ptr_of(q2ctx);
+                    if (__builtin_expect(q2cdf[q_alpha] == 0, 0)) q2cdf = cdf_Q2.init_laplace(q2ctx, 0);
+                    cdf_Q2.encode_cdf_only(rc, q2cdf, q);
                 } else {
                     uint32_t cctx, fctx;
                     compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, cctx, fctx);
@@ -714,7 +727,7 @@ struct QualCodec {
                 uint64_t qsum = 0;
                 for (uint32_t i = 0; i < rlen; ++i) qsum += char_to_id[qual[i]];
                 rclass = compute_rclass8(qsum, rlen, q_alpha);
-                rclass_cdf.encode(rc, rclass);
+                rclass_cdf[len_bin8(rlen)].encode(rc, rclass);
             }
 
             if constexpr (IS_HIFI) compute_dna_hp64(seq, rlen, dctx_buf);
@@ -827,6 +840,8 @@ struct QualCodec {
         cdf_N.init(q_alpha, 2, 16, 4096, false);
 
         if (!long_mode) {
+            const bool use_q2_lock = (q_alpha > 8 && out_alphabet[0] <= '#');
+            if (use_q2_lock) cdf_Q2.init(q_alpha, 4, 32, 8192, false);
             int sub_cnt = (q_alpha <= 8) ? 512 : ((q_alpha <= 56) ? 256 : 64);
             uint16_t stepO1 = (q_alpha <= 8) ? 24 : 12;
             uint16_t stepF  = (q_alpha <= 8) ? 20 : ((q_alpha <= 48) ? 10 : 8);
@@ -835,9 +850,9 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
-            else                     encode_short_impl<2>(rc, raw_data, records, char_to_id, q_alpha, mode_id);
+            if (sub_cnt == 512)      encode_short_impl<0>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock);
+            else if (sub_cnt == 256) encode_short_impl<1>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock);
+            else                     encode_short_impl<2>(rc, raw_data, records, char_to_id, q_alpha, mode_id, use_q2_lock);
             return;
         }
 
@@ -849,7 +864,7 @@ struct QualCodec {
         uint16_t stepF  = is_hifi ? 6 : 8;
         uint16_t maxT   = 2048;
 
-        rclass_cdf.init(8, 16, 4096);
+        for (int i = 0; i < 8; ++i) rclass_cdf[i].init(8, 16, 4096);
         cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 4), stepO1, maxT, true);
         cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * subA), stepF, maxT, false);
         cdf_B.init(q_alpha, static_cast<uint32_t>(q_alpha * subB), stepF, maxT, false);
@@ -878,7 +893,7 @@ struct QualCodec {
         RangeDecoder& rc, const std::vector<uint32_t>& lengths,
         const std::vector<uint8_t>& seqs, const uint8_t* alpha_ptr,
         int q_alpha, int mode_id, uint8_t* out_qptr,
-        const std::atomic<uint32_t>* dna_reads_done)
+        const std::atomic<uint32_t>* dna_reads_done, bool use_q2_lock)
     {
         const uint32_t nreads = static_cast<uint32_t>(lengths.size());
         uint64_t g_base = 0;
@@ -892,6 +907,7 @@ struct QualCodec {
             const uint32_t t35 = (35u * eff_len + 99u) / 100u;
             const uint32_t t65 = (65u * eff_len + 99u) / 100u;
             const uint32_t t85 = (85u * eff_len + 99u) / 100u;
+            const uint32_t half_len = rlen >> 1;
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
             int ewma_d = 0;
@@ -903,6 +919,11 @@ struct QualCodec {
                     uint16_t* ncdf = cdf_N.ptr_of(nctx);
                     if (__builtin_expect(ncdf[q_alpha] == 0, 0)) ncdf = cdf_N.init_laplace(nctx, 0);
                     q = cdf_N.decode_cdf_only_hint(rc, ncdf, 0);
+                } else if (use_q2_lock && __builtin_expect(q1 == 0 && q2 == 0, 0)) {
+                    uint32_t q2ctx = ((p >= half_len) ? 2u : 0u) | ((run_len >= 4) ? 1u : 0u);
+                    uint16_t* q2cdf = cdf_Q2.ptr_of(q2ctx);
+                    if (__builtin_expect(q2cdf[q_alpha] == 0, 0)) q2cdf = cdf_Q2.init_laplace(q2ctx, 0);
+                    q = cdf_Q2.decode_cdf_only_hint(rc, q2cdf, 0);
                 } else {
                     uint32_t cctx, fctx;
                     compute_short_ctx<SUB_MODE>(q1, q2, q3, mode_id, run_len, ewma_d, p, t35, t65, t85, cctx, fctx);
@@ -959,7 +980,7 @@ struct QualCodec {
             const uint8_t* seq = seqs.data() + g_base;
 
             int rclass = 4;
-            if (rlen >= 24) rclass = rclass_cdf.decode(rc);
+            if (rlen >= 24) rclass = rclass_cdf[len_bin8(rlen)].decode(rc);
 
             if constexpr (IS_HIFI) compute_dna_hp64(seq, rlen, dctx_buf);
             else compute_dna_3mer68(seq, rlen, dctx_buf);
@@ -1056,6 +1077,8 @@ struct QualCodec {
         cdf_N.init(q_alpha, 2, 16, 4096, false);
 
         if (!long_mode) {
+            const bool use_q2_lock = (q_alpha > 8 && alphabet[0] <= '#');
+            if (use_q2_lock) cdf_Q2.init(q_alpha, 4, 32, 8192, false);
             int sub_cnt = (q_alpha <= 8) ? 512 : ((q_alpha <= 56) ? 256 : 64);
             uint16_t stepO1 = (q_alpha <= 8) ? 24 : 12;
             uint16_t stepF  = (q_alpha <= 8) ? 20 : ((q_alpha <= 48) ? 10 : 8);
@@ -1064,9 +1087,9 @@ struct QualCodec {
             cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 16), stepO1, maxT, true);
             cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * sub_cnt), stepF, maxT, false);
 
-            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
-            else                     decode_short_impl<2>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done);
+            if (sub_cnt == 512)      decode_short_impl<0>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock);
+            else if (sub_cnt == 256) decode_short_impl<1>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock);
+            else                     decode_short_impl<2>(rc, lengths, seqs, alphabet.data(), q_alpha, mode_id, out_quals.data(), dna_reads_done, use_q2_lock);
             return;
         }
 
@@ -1078,7 +1101,7 @@ struct QualCodec {
         uint16_t stepF  = is_hifi ? 6 : 8;
         uint16_t maxT   = 2048;
 
-        rclass_cdf.init(8, 16, 4096);
+        for (int i = 0; i < 8; ++i) rclass_cdf[i].init(8, 16, 4096);
         cdf_o1.init(q_alpha, static_cast<uint32_t>(q_alpha * 4), stepO1, maxT, true);
         cdf_A.init(q_alpha, static_cast<uint32_t>(q_alpha * subA), stepF, maxT, false);
         cdf_B.init(q_alpha, static_cast<uint32_t>(q_alpha * subB), stepF, maxT, false);

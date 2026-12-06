@@ -92,6 +92,7 @@ inline int tokenize_header(const uint8_t* data, uint32_t len, HeaderToken out[MA
 struct HeaderColState {
     BitModel same_val;
     BitModel same_delta;
+    BitModel eq_seq_len;
     BitModel is_hex;
     CleanIntCoder delta_coder;
     CleanIntCoder direct_coder;
@@ -100,6 +101,7 @@ struct HeaderColState {
 
     uint64_t prev_uval = 0;
     int64_t prev_delta = 1;
+    bool prev_matched_seq_len = false;
     int32_t ema_val_bits = 160;   // scaled by 16
     int32_t ema_delta_bits = 144; // scaled by 16 (slight default preference for delta)
     std::string prev_str;
@@ -166,7 +168,7 @@ struct HeaderCodecState {
         }
     }
 
-    void set_prev_from_tokens(const HeaderToken toks[MAX_HDR_COLS], int nt) {
+    void set_prev_from_tokens(const HeaderToken toks[MAX_HDR_COLS], int nt, uint32_t seq_len = 0) {
         prev_nt = nt;
         for (int c = 0; c < nt; ++c) {
             prev_delims[c] = toks[c].delim;
@@ -174,13 +176,15 @@ struct HeaderCodecState {
             if (toks[c].is_uint) {
                 cols[c].prev_uval = toks[c].uval;
                 cols[c].prev_delta = 1;
+                cols[c].prev_matched_seq_len = (seq_len > 0 && toks[c].uval == seq_len);
             } else {
                 cols[c].prev_str.assign(reinterpret_cast<const char*>(toks[c].ptr), toks[c].len);
+                cols[c].prev_matched_seq_len = false;
             }
         }
     }
 
-    void encode_header(RangeEncoder& rc, const uint8_t* data, uint32_t len) {
+    void encode_header(RangeEncoder& rc, const uint8_t* data, uint32_t len, uint32_t seq_len = 0) {
         HeaderToken toks[MAX_HDR_COLS];
         int nt = tokenize_header(data, len, toks);
 
@@ -199,7 +203,7 @@ struct HeaderCodecState {
             raw_len_coder.encode_uint(rc, len);
             encode_raw_bytes(rc, data, len);
             if (nt > 0) {
-                set_prev_from_tokens(toks, nt);
+                set_prev_from_tokens(toks, nt, seq_len);
             } else {
                 prev_nt = -1;
             }
@@ -209,6 +213,15 @@ struct HeaderCodecState {
         for (int c = 0; c < nt; ++c) {
             auto& col = cols[c];
             if (toks[c].is_uint) {
+                if (col.prev_matched_seq_len && seq_len > 0) {
+                    bool is_sl = (toks[c].uval == seq_len);
+                    col.eq_seq_len.encode(rc, is_sl ? 1 : 0, 5);
+                    if (is_sl) {
+                        col.prev_uval = toks[c].uval;
+                        col.prev_matched_seq_len = true;
+                        continue;
+                    }
+                }
                 int64_t delta = static_cast<int64_t>(toks[c].uval) - static_cast<int64_t>(col.prev_uval);
                 if (delta == 0) {
                     col.same_val.encode(rc, 1, 5);
@@ -226,6 +239,7 @@ struct HeaderCodecState {
                     col.update_mode_ema(toks[c].uval, delta);
                     col.prev_uval = toks[c].uval;
                 }
+                col.prev_matched_seq_len = (seq_len > 0 && toks[c].uval == seq_len);
             } else {
                 uint32_t cur_len = toks[c].len;
                 const uint8_t* p = toks[c].ptr;
@@ -261,7 +275,7 @@ struct HeaderCodecState {
         }
     }
 
-    void decode_header(RangeDecoder& rc, std::vector<uint8_t>& out) {
+    void decode_header(RangeDecoder& rc, std::vector<uint8_t>& out, uint32_t seq_len = 0) {
         size_t start_off = out.size();
         int match_struct = same_struct_bm.decode(rc, 5);
         if (!match_struct) {
@@ -270,7 +284,7 @@ struct HeaderCodecState {
             HeaderToken toks[MAX_HDR_COLS];
             int nt = tokenize_header(out.data() + start_off, len, toks);
             if (nt > 0) {
-                set_prev_from_tokens(toks, nt);
+                set_prev_from_tokens(toks, nt, seq_len);
             } else {
                 prev_nt = -1;
             }
@@ -281,23 +295,34 @@ struct HeaderCodecState {
         for (int c = 0; c < prev_nt; ++c) {
             auto& col = cols[c];
             if (prev_is_uint[c]) {
-                if (!col.same_val.decode(rc, 5)) {
-                    uint64_t new_val;
-                    int64_t delta;
-                    if (col.prefer_direct()) {
-                        new_val = col.direct_coder.decode_uint(rc);
-                        delta = static_cast<int64_t>(new_val) - static_cast<int64_t>(col.prev_uval);
-                    } else {
-                        if (col.same_delta.decode(rc, 5)) {
-                            delta = col.prev_delta;
-                        } else {
-                            delta = col.delta_coder.decode_int(rc);
-                            col.prev_delta = delta;
-                        }
-                        new_val = static_cast<uint64_t>(static_cast<int64_t>(col.prev_uval) + delta);
+                bool deduced_sl = false;
+                if (col.prev_matched_seq_len && seq_len > 0) {
+                    if (col.eq_seq_len.decode(rc, 5)) {
+                        col.prev_uval = seq_len;
+                        col.prev_matched_seq_len = true;
+                        deduced_sl = true;
                     }
-                    col.update_mode_ema(new_val, delta);
-                    col.prev_uval = new_val;
+                }
+                if (!deduced_sl) {
+                    if (!col.same_val.decode(rc, 5)) {
+                        uint64_t new_val;
+                        int64_t delta;
+                        if (col.prefer_direct()) {
+                            new_val = col.direct_coder.decode_uint(rc);
+                            delta = static_cast<int64_t>(new_val) - static_cast<int64_t>(col.prev_uval);
+                        } else {
+                            if (col.same_delta.decode(rc, 5)) {
+                                delta = col.prev_delta;
+                            } else {
+                                delta = col.delta_coder.decode_int(rc);
+                                col.prev_delta = delta;
+                            }
+                            new_val = static_cast<uint64_t>(static_cast<int64_t>(col.prev_uval) + delta);
+                        }
+                        col.update_mode_ema(new_val, delta);
+                        col.prev_uval = new_val;
+                    }
+                    col.prev_matched_seq_len = (seq_len > 0 && col.prev_uval == seq_len);
                 }
                 // Fast uint64 to decimal
                 uint64_t v = col.prev_uval;

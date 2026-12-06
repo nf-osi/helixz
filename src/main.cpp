@@ -181,7 +181,7 @@ static std::vector<uint8_t> compress_block(
             for (const auto& rec : blk.records) {
                 const uint8_t* hp = active_data + rec.header.off;
                 const uint8_t* pp = active_data + rec.plus.off;
-                hstate.encode_header(rc_hdr, hp, rec.header.len);
+                hstate.encode_header(rc_hdr, hp, rec.header.len, rec.seq.len);
                 hstate.encode_plus(rc_hdr, pp, rec.plus.len, hp, rec.header.len);
             }
             rc_hdr.finish();
@@ -399,7 +399,7 @@ static bool decompress_block(
             HeaderCodecState hstate;
             for (uint32_t i = 0; i < num_reads; ++i) {
                 dh.hdr_off.push_back(dh.hdr_buf.size());
-                hstate.decode_header(rc_hdr, dh.hdr_buf);
+                hstate.decode_header(rc_hdr, dh.hdr_buf, lengths[i]);
                 uint64_t hs = dh.hdr_off.back();
                 uint32_t hl = static_cast<uint32_t>(dh.hdr_buf.size() - hs);
 
