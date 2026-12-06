@@ -1,0 +1,12 @@
+helixz
+*.o
+*.gcda
+*.gcno
+*.hz
+*.hxz
+testdata/
+testdata_scale/
+experiments/
+bench/results/
+__pycache__/
+*.pyc
