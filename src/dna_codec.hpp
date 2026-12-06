@@ -1256,7 +1256,245 @@ struct DnaCodec {
         uint32_t cur_is_rc_val = 0;
         bool cur_h_valid = false;
         bool pending_insert = false;
+        bool kmer_dirty = false;
     };
+
+    static inline void resync_kmers(DnaLane& L, const uint8_t* hptr, size_t cur_hpos) {
+        uint32_t fk = 0, rk = 0;
+        for (int i = K; i >= 1; --i) {
+            uint32_t c = hptr[cur_hpos - static_cast<size_t>(i)];
+            fk = (fk << 2) | c;
+            rk = (rk >> 2) | ((c ^ 3u) << (2 * (K - 1)));
+        }
+        L.ctx_bases = fk;
+        L.fwd_kmer = fk & KMER_MASK;
+        L.rc_kmer = rk;
+        L.kmer_dirty = false;
+    }
+
+    static inline uint32_t valid_hptr_len_simd(const uint8_t* hptr, int64_t rpos, int rdir, uint32_t limit) {
+        uint32_t j = 0;
+#ifdef __SSSE3__
+        const __m128i v3 = _mm_set1_epi8(3);
+        if (rdir == 1) {
+            const uint8_t* hp = hptr + rpos;
+            for (; j + 16 <= limit; j += 16) {
+                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hp + j));
+                uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(hv, v3)));
+                if (m != 0) return j + static_cast<uint32_t>(__builtin_ctz(m));
+            }
+        } else {
+            const __m128i rev_shuf = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+            for (; j + 16 <= limit; j += 16) {
+                __m128i hv = _mm_shuffle_epi8(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(hptr + rpos - static_cast<int64_t>(j) - 15)),
+                    rev_shuf);
+                uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(hv, v3)));
+                if (m != 0) return j + static_cast<uint32_t>(__builtin_ctz(m));
+            }
+        }
+#endif
+        for (; j < limit; ++j) {
+            if (hptr[rpos + static_cast<int64_t>(j) * rdir] >= 4) return j;
+        }
+        return limit;
+    }
+
+    static inline uint32_t exact_match_len_simd(
+        const uint8_t* seq, const uint8_t* hptr, int64_t rpos, int rdir, uint32_t limit)
+    {
+        uint32_t j = 0;
+#ifdef __SSSE3__
+        if (rdir == 1) {
+            const __m128i lut = _mm_setr_epi8('A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+            const uint8_t* hp = hptr + rpos;
+            for (; j + 16 <= limit; j += 16) {
+                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hp + j));
+                __m128i exp_ascii = _mm_shuffle_epi8(lut, hv);
+                __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(seq + j));
+                uint32_t mm = static_cast<uint32_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(exp_ascii, sv))) & 0xFFFFu;
+                if (mm != 0) return j + static_cast<uint32_t>(__builtin_ctz(mm));
+            }
+        } else {
+            const __m128i lut_rc = _mm_setr_epi8('T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+            const __m128i rev_shuf = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+            for (; j + 16 <= limit; j += 16) {
+                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hptr + rpos - static_cast<int64_t>(j) - 15));
+                __m128i exp_ascii = _mm_shuffle_epi8(lut_rc, _mm_shuffle_epi8(hv, rev_shuf));
+                __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(seq + j));
+                uint32_t mm = static_cast<uint32_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(exp_ascii, sv))) & 0xFFFFu;
+                if (mm != 0) return j + static_cast<uint32_t>(__builtin_ctz(mm));
+            }
+        }
+#endif
+        const uint8_t rx = (rdir == 1) ? 0u : 3u;
+        for (; j < limit; ++j) {
+            uint8_t hb = hptr[rpos + static_cast<int64_t>(j) * rdir];
+            if (seq[j] != CODE_TO_BASE[hb ^ rx]) return j;
+        }
+        return limit;
+    }
+
+    static inline void copy_exact_enc(
+        uint8_t* dst_h, const uint8_t* hptr, int64_t rpos, int rdir, uint32_t len)
+    {
+        if (rdir == 1) {
+            std::memcpy(dst_h, hptr + rpos, len);
+            return;
+        }
+        uint32_t j = 0;
+#ifdef __SSSE3__
+        const __m128i rev_shuf = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+        const __m128i xor3 = _mm_set1_epi8(3);
+        for (; j + 16 <= len; j += 16) {
+            __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hptr + rpos - static_cast<int64_t>(j) - 15));
+            __m128i cv = _mm_xor_si128(_mm_shuffle_epi8(hv, rev_shuf), xor3);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_h + j), cv);
+        }
+#endif
+        for (; j < len; ++j) dst_h[j] = static_cast<uint8_t>(hptr[rpos - static_cast<int64_t>(j)] ^ 3u);
+    }
+
+    static inline void copy_exact_dec(
+        uint8_t* dst_h, uint8_t* dst_seq, const uint8_t* hptr, int64_t rpos, int rdir, uint32_t len)
+    {
+        uint32_t j = 0;
+#ifdef __SSSE3__
+        const __m128i lut = _mm_setr_epi8('A','C','G','T', 'N',0,0,0, 0,0,0,0, 0,0,0,0);
+        if (rdir == 1) {
+            const uint8_t* hp = hptr + rpos;
+            for (; j + 16 <= len; j += 16) {
+                __m128i cv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hp + j));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_h + j), cv);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_seq + j), _mm_shuffle_epi8(lut, cv));
+            }
+        } else {
+            const __m128i rev_shuf = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+            const __m128i xor3 = _mm_set1_epi8(3);
+            for (; j + 16 <= len; j += 16) {
+                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hptr + rpos - static_cast<int64_t>(j) - 15));
+                __m128i cv = _mm_xor_si128(_mm_shuffle_epi8(hv, rev_shuf), xor3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_h + j), cv);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_seq + j), _mm_shuffle_epi8(lut, cv));
+            }
+        }
+#endif
+        const uint8_t rx = (rdir == 1) ? 0u : 3u;
+        for (; j < len; ++j) {
+            uint8_t c = static_cast<uint8_t>(hptr[rpos + static_cast<int64_t>(j) * rdir] ^ rx);
+            dst_h[j] = c;
+            dst_seq[j] = CODE_TO_BASE[c];
+        }
+    }
+
+    static inline void encode_uniform(RangeEncoder& rc, uint32_t val, uint32_t range_n) {
+        if (range_n <= 1) return;
+        int b = 31 - __builtin_clz(range_n);
+        uint32_t thresh = (1u << (b + 1)) - range_n;
+        if (val < thresh) {
+            rc.encode_direct(val, b);
+        } else {
+            uint32_t v = val + thresh;
+            rc.encode_direct(v >> 1, b);
+            rc.encode_direct(v & 1u, 1);
+        }
+    }
+
+    static inline uint32_t decode_uniform(RangeDecoder& rc, uint32_t range_n) {
+        if (range_n <= 1) return 0;
+        int b = 31 - __builtin_clz(range_n);
+        uint32_t thresh = (1u << (b + 1)) - range_n;
+        uint32_t v = rc.decode_direct(b);
+        if (v < thresh) return v;
+        return ((v << 1) | rc.decode_direct(1)) - thresh;
+    }
+
+    static inline void encode_golomb_run(
+        RangeEncoder& rc, uint32_t run, uint32_t max_run,
+        uint8_t& run_ord, BitModel* bm_hit, BitModel* bm_end)
+    {
+        uint32_t rem = max_run;
+        uint32_t r = run;
+        while (rem > 0) {
+            uint32_t step = 1u << run_ord;
+            if (step >= rem) {
+                int hit = (r == rem) ? 1 : 0;
+                bm_end[run_ord].encode(rc, hit, 5);
+                if (hit) {
+                    if (run_ord < 6) ++run_ord;
+                } else {
+                    encode_uniform(rc, r, rem);
+                    if (run_ord > 1) --run_ord;
+                }
+                return;
+            }
+            int hit = (r >= step) ? 1 : 0;
+            bm_hit[run_ord].encode(rc, hit, 5);
+            if (hit) {
+                r -= step;
+                rem -= step;
+                if (run_ord < 6) ++run_ord;
+            } else {
+                rc.encode_direct(r, run_ord);
+                if (run_ord > 1) --run_ord;
+                return;
+            }
+        }
+    }
+
+    static inline uint32_t decode_golomb_run(
+        RangeDecoder& rc, uint32_t max_run,
+        uint8_t& run_ord, BitModel* bm_hit, BitModel* bm_end)
+    {
+        uint32_t rem = max_run;
+        uint32_t total = 0;
+        while (rem > 0) {
+            uint32_t step = 1u << run_ord;
+            if (step >= rem) {
+                if (bm_end[run_ord].decode(rc, 5)) {
+                    total += rem;
+                    if (run_ord < 6) ++run_ord;
+                } else {
+                    total += decode_uniform(rc, rem);
+                    if (run_ord > 1) --run_ord;
+                }
+                return total;
+            }
+            if (bm_hit[run_ord].decode(rc, 5)) {
+                total += step;
+                rem -= step;
+                if (run_ord < 6) ++run_ord;
+            } else {
+                total += rc.decode_direct(run_ord);
+                if (run_ord > 1) --run_ord;
+                return total;
+            }
+        }
+        return total;
+    }
+
+    static inline uint32_t compute_max_run_bound(
+        const DnaLane& L, uint32_t p, uint32_t rlen, size_t cur_hpos, size_t hcap)
+    {
+        int64_t avail_h = 0;
+        if (L.ref_dir > 0) {
+            if (L.ref_pos <= 0 || L.ref_pos >= static_cast<int64_t>(hcap)) return 0;
+            avail_h = static_cast<int64_t>(hcap) - L.ref_pos;
+            if (L.ref_pos < static_cast<int64_t>(cur_hpos)) {
+                avail_h = std::min<int64_t>(avail_h, static_cast<int64_t>(cur_hpos) - L.ref_pos);
+            }
+        } else {
+            if (L.ref_pos <= 0 || L.ref_pos >= static_cast<int64_t>(hcap)) return 0;
+            if (L.ref_pos < static_cast<int64_t>(cur_hpos)) {
+                avail_h = L.ref_pos; // rpos - (m - 1) >= 1 => m <= rpos
+            } else {
+                avail_h = (L.ref_pos - static_cast<int64_t>(cur_hpos) + 1) >> 1;
+            }
+        }
+        if (avail_h < 8) return 0;
+        uint32_t cap = std::min<uint32_t>(rlen - p, 256u);
+        return static_cast<uint32_t>(std::min<int64_t>(avail_h, static_cast<int64_t>(cap)));
+    }
 
     static inline int score_exact_raw(
         const uint8_t* seq, uint32_t p, uint32_t rlen,
@@ -1330,6 +1568,10 @@ struct DnaCodec {
         std::array<std::array<Model3, 4>, LANES> lane_err_type{};
         std::array<std::array<BitModel, 10>, LANES> lane_use_anchor{};
         std::array<std::array<Count4, 16>, LANES> lane_o2{};
+        std::array<uint8_t, LANES> lane_run_ord{};
+        lane_run_ord.fill(4);
+        std::array<std::array<BitModel, 7>, LANES> lane_run_hit{};
+        std::array<std::array<BitModel, 7>, LANES> lane_run_end{};
         uint32_t next_ri = 0;
         int live = 0;
 
@@ -1382,12 +1624,10 @@ struct DnaCodec {
                 if (__builtin_expect(!L.active_lane, 0)) continue;
                 RangeEncoder& rc = rcs[k];
 
-                const uint32_t p = L.p;
+                uint32_t p = L.p;
                 const uint32_t rlen = L.rlen;
                 const bool long_read = L.long_read;
-                const size_t cur_hpos = L.hist_base + p;
-                uint8_t raw_c = L.seq[p];
-                uint8_t code = BASE_TO_CODE[raw_c];
+                size_t cur_hpos = L.hist_base + p;
 
                 auto flush_pending = [&]() {
                     if (L.pending_insert) {
@@ -1395,6 +1635,64 @@ struct DnaCodec {
                         L.pending_insert = false;
                     }
                 };
+
+                bool known_mismatch = false;
+                if constexpr (!HAS_EXT) {
+                    if (__builtin_expect(L.active && L.streak >= 8 && L.err_win == 0 && rlen - p >= 8, 0)) {
+                        uint32_t bnd = compute_max_run_bound(L, p, rlen, cur_hpos, hcap);
+                        if (bnd >= 8) {
+                            uint32_t max_run = valid_hptr_len_simd(hptr, L.ref_pos, L.ref_dir, bnd);
+                            if (max_run >= 8) {
+                                uint32_t run = exact_match_len_simd(L.seq + p, hptr, L.ref_pos, L.ref_dir, max_run);
+                                encode_golomb_run(rc, run, max_run, lane_run_ord[k], lane_run_hit[k].data(), lane_run_end[k].data());
+                                if (run > 0) {
+                                    copy_exact_enc(hptr + cur_hpos, hptr, L.ref_pos, L.ref_dir, run);
+                                    L.p += run;
+                                    L.ref_pos += static_cast<int64_t>(run) * L.ref_dir;
+                                    L.streak = std::min(L.streak + static_cast<int>(run), 63);
+                                    L.valid_k += static_cast<int>(run);
+                                    L.prev_was_N = 0;
+                                    L.cur_h_valid = false;
+                                    L.pending_insert = false;
+                                    L.kmer_dirty = true;
+                                }
+                                if (L.p >= rlen) {
+                                    if (!load_next(L)) --live;
+                                    continue;
+                                }
+                                p = L.p;
+                                cur_hpos = L.hist_base + p;
+                                if (run == max_run) {
+                                    bool next_act = (L.ref_pos > 0 && L.ref_pos < static_cast<int64_t>(hcap) && hptr[L.ref_pos] < 4);
+                                    if (!next_act) {
+                                        L.active = false;
+                                        if (L.kmer_dirty) resync_kmers(L, hptr, cur_hpos);
+                                        if (L.valid_k >= K) {
+                                            uint32_t canon = (L.fwd_kmer <= L.rc_kmer) ? L.fwd_kmer : L.rc_kmer;
+                                            L.cur_h = hash_kmer(canon);
+                                            L.cur_is_rc_val = (L.rc_kmer < L.fwd_kmer) ? 1u : 0u;
+                                            L.cur_ins_pos = static_cast<uint32_t>(cur_hpos);
+                                            L.cur_h_valid = true;
+                                            L.pending_insert = false;
+                                            if ((L.cur_h & sample_mask) == 0) __builtin_prefetch(&htab[L.cur_h & hash_mask], 1, 1);
+                                        }
+                                    } else {
+                                        int64_t pf_rp = L.ref_pos + 32 * L.ref_dir;
+                                        if (pf_rp > 0 && pf_rp < static_cast<int64_t>(hcap)) __builtin_prefetch(&hptr[pf_rp], 0, 1);
+                                    }
+                                    continue;
+                                }
+                                known_mismatch = true;
+                            }
+                        }
+                    }
+                    if (__builtin_expect(L.kmer_dirty, 0)) {
+                        resync_kmers(L, hptr, cur_hpos);
+                    }
+                }
+
+                uint8_t raw_c = L.seq[p];
+                uint8_t code = BASE_TO_CODE[raw_c];
 
                 bool skipped = false;
                 if constexpr (HAS_EXT) {
@@ -1515,9 +1813,12 @@ struct DnaCodec {
                     if (L.active) {
                         uint8_t pred = hptr[L.ref_pos] ^ static_cast<uint8_t>(L.ref_xor);
                         int ecnt = __builtin_popcount(L.err_win);
-                        int mctx = (std::min(L.streak, 7) << 3) | std::min(ecnt, 7);
-                        int is_match = (code == pred) ? 1 : 0;
-                        lane_anchor_bm[k][mctx].encode(rc, is_match, 5);
+                        int is_match = 0;
+                        if (!known_mismatch) {
+                            int mctx = (std::min(L.streak, 7) << 3) | std::min(ecnt, 7);
+                            is_match = (code == pred) ? 1 : 0;
+                            lane_anchor_bm[k][mctx].encode(rc, is_match, 5);
+                        }
 
                         if (__builtin_expect(is_match != 0, 1)) {
                             anchor_matched = true;
@@ -1648,6 +1949,10 @@ struct DnaCodec {
         std::array<std::array<Model3, 4>, LANES> lane_err_type{};
         std::array<std::array<BitModel, 10>, LANES> lane_use_anchor{};
         std::array<std::array<Count4, 16>, LANES> lane_o2{};
+        std::array<uint8_t, LANES> lane_run_ord{};
+        lane_run_ord.fill(4);
+        std::array<std::array<BitModel, 7>, LANES> lane_run_hit{};
+        std::array<std::array<BitModel, 7>, LANES> lane_run_end{};
         uint32_t next_ri = 0;
         int live = 0;
         uint32_t completed_reads = 0;
@@ -1686,6 +1991,16 @@ struct DnaCodec {
         uint32_t step_cnt = 0;
         uint32_t next_activate = stagger;
 
+        auto publish_completed = [&]() {
+            if (reads_done_ptr && pending_lanes == 0 && ((++completed_reads) & (pub_step - 1u)) == 0) {
+                uint32_t min_ri = next_ri;
+                for (int j = 0; j < LANES; ++j) {
+                    if (lanes[j].active_lane && lanes[j].ri < min_ri) min_ri = lanes[j].ri;
+                }
+                reads_done_ptr->store(min_ri, std::memory_order_release);
+            }
+        };
+
         while (live > 0 || pending_lanes > 0) {
             if (__builtin_expect(pending_lanes > 0, 0)) {
                 if (step_cnt >= next_activate) {
@@ -1701,10 +2016,10 @@ struct DnaCodec {
                 if (__builtin_expect(!L.active_lane, 0)) continue;
                 RangeDecoder& rc = *rds[k];
 
-                const uint32_t p = L.p;
+                uint32_t p = L.p;
                 const uint32_t rlen = L.rlen;
                 const bool long_read = L.long_read;
-                const size_t cur_hpos = L.hist_base + p;
+                size_t cur_hpos = L.hist_base + p;
 
                 auto flush_pending = [&]() {
                     if (L.pending_insert) {
@@ -1712,6 +2027,61 @@ struct DnaCodec {
                         L.pending_insert = false;
                     }
                 };
+
+                bool known_mismatch = false;
+                if constexpr (!HAS_EXT) {
+                    if (__builtin_expect(L.active && L.streak >= 8 && L.err_win == 0 && rlen - p >= 8, 0)) {
+                        uint32_t bnd = compute_max_run_bound(L, p, rlen, cur_hpos, hcap);
+                        if (bnd >= 8) {
+                            uint32_t max_run = valid_hptr_len_simd(hptr, L.ref_pos, L.ref_dir, bnd);
+                            if (max_run >= 8) {
+                                uint32_t run = decode_golomb_run(rc, max_run, lane_run_ord[k], lane_run_hit[k].data(), lane_run_end[k].data());
+                                if (run > 0) {
+                                    copy_exact_dec(hptr + cur_hpos, L.out_seq + p, hptr, L.ref_pos, L.ref_dir, run);
+                                    L.p += run;
+                                    L.ref_pos += static_cast<int64_t>(run) * L.ref_dir;
+                                    L.streak = std::min(L.streak + static_cast<int>(run), 63);
+                                    L.valid_k += static_cast<int>(run);
+                                    L.prev_was_N = 0;
+                                    L.cur_h_valid = false;
+                                    L.pending_insert = false;
+                                    L.kmer_dirty = true;
+                                }
+                                if (L.p >= rlen) {
+                                    if (!load_next(L)) --live;
+                                    publish_completed();
+                                    continue;
+                                }
+                                p = L.p;
+                                cur_hpos = L.hist_base + p;
+                                if (run == max_run) {
+                                    bool next_act = (L.ref_pos > 0 && L.ref_pos < static_cast<int64_t>(hcap) && hptr[L.ref_pos] < 4);
+                                    if (!next_act) {
+                                        L.active = false;
+                                        if (L.kmer_dirty) resync_kmers(L, hptr, cur_hpos);
+                                        if (L.valid_k >= K) {
+                                            uint32_t canon = (L.fwd_kmer <= L.rc_kmer) ? L.fwd_kmer : L.rc_kmer;
+                                            L.cur_h = hash_kmer(canon);
+                                            L.cur_is_rc_val = (L.rc_kmer < L.fwd_kmer) ? 1u : 0u;
+                                            L.cur_ins_pos = static_cast<uint32_t>(cur_hpos);
+                                            L.cur_h_valid = true;
+                                            L.pending_insert = false;
+                                            if ((L.cur_h & sample_mask) == 0) __builtin_prefetch(&htab[L.cur_h & hash_mask], 1, 1);
+                                        }
+                                    } else {
+                                        int64_t pf_rp = L.ref_pos + 32 * L.ref_dir;
+                                        if (pf_rp > 0 && pf_rp < static_cast<int64_t>(hcap)) __builtin_prefetch(&hptr[pf_rp], 0, 1);
+                                    }
+                                    continue;
+                                }
+                                known_mismatch = true;
+                            }
+                        }
+                    }
+                    if (__builtin_expect(L.kmer_dirty, 0)) {
+                        resync_kmers(L, hptr, cur_hpos);
+                    }
+                }
 
                 bool skipped = false;
                 if constexpr (HAS_EXT) {
@@ -1816,8 +2186,11 @@ struct DnaCodec {
                     if (L.active) {
                         uint8_t pred = hptr[L.ref_pos] ^ static_cast<uint8_t>(L.ref_xor);
                         int ecnt = __builtin_popcount(L.err_win);
-                        int mctx = (std::min(L.streak, 7) << 3) | std::min(ecnt, 7);
-                        int is_match = lane_anchor_bm[k][mctx].decode(rc, 5);
+                        int is_match = 0;
+                        if (!known_mismatch) {
+                            int mctx = (std::min(L.streak, 7) << 3) | std::min(ecnt, 7);
+                            is_match = lane_anchor_bm[k][mctx].decode(rc, 5);
+                        }
 
                         if (__builtin_expect(is_match != 0, 1)) {
                             anchor_matched = true;
