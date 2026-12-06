@@ -423,8 +423,8 @@ struct DnaCodec {
         if constexpr (USE_O11) { if (r11) s11 = r11->sum(); }
 #endif
         uint32_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3];
-        uint32_t r = rc.scale_range(f0 + f1 + f2 + f3);
-        uint32_t code_val = rc.code;
+        uint64_t r = rc.scale_range(f0 + f1 + f2 + f3);
+        uint64_t code_val = rc.code;
         int sym;
         uint32_t cum;
         if (code_val < f0 * r) {

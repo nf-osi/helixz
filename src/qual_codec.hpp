@@ -187,15 +187,15 @@ struct FastCDFPool {
 
     inline int decode_cdf_hint(RangeDecoder& rc, const uint16_t* cdf, int hint) const {
         uint32_t total = cdf[nsym];
-        uint32_t r = rc.scale_range(total);
+        uint64_t r = rc.scale_range(total);
         uint32_t h_lo = cdf[hint];
         uint32_t h_hi = cdf[hint + 1];
-        uint32_t lo_b = h_lo * r;
-        uint32_t hi_b = h_hi * r;
-        uint32_t code = rc.code;
+        uint64_t lo_b = h_lo * r;
+        uint64_t hi_b = h_hi * r;
+        uint64_t code = rc.code;
         if (__builtin_expect(code >= lo_b && (hint == nsym - 1 || code < hi_b), 1)) {
             rc.code = code - lo_b;
-            rc.range = (h_hi - h_lo) * r;
+            rc.range = static_cast<uint64_t>(h_hi - h_lo) * r;
             rc.normalize();
             return hint;
         }
@@ -316,15 +316,15 @@ struct FastCDFPool {
         int hint)
     {
         uint32_t tot = uint32_t(wA) * cdfA[nsym] + uint32_t(wB) * cdfB[nsym] + uint32_t(wC) * cdfC[nsym];
-        uint32_t r = rc.scale_range(tot);
+        uint64_t r = rc.scale_range(tot);
         uint32_t h_lo = uint32_t(wA) * cdfA[hint]     + uint32_t(wB) * cdfB[hint]     + uint32_t(wC) * cdfC[hint];
         uint32_t h_hi = uint32_t(wA) * cdfA[hint + 1] + uint32_t(wB) * cdfB[hint + 1] + uint32_t(wC) * cdfC[hint + 1];
-        uint32_t lo_b = h_lo * r;
-        uint32_t hi_b = h_hi * r;
-        uint32_t code = rc.code;
+        uint64_t lo_b = h_lo * r;
+        uint64_t hi_b = h_hi * r;
+        uint64_t code = rc.code;
         if (code >= lo_b && (hint == nsym - 1 || code < hi_b)) {
             rc.code = code - lo_b;
-            rc.range = (h_hi - h_lo) * r;
+            rc.range = static_cast<uint64_t>(h_hi - h_lo) * r;
             rc.normalize();
             return hint;
         }
