@@ -1,5 +1,7 @@
 helixz
 *.o
+*.a
+*.hxi
 *.gcda
 *.gcno
 *.hz

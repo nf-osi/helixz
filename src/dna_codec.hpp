@@ -8,7 +8,11 @@
 #include <array>
 #include <cmath>
 #include <atomic>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace helixz {
 
@@ -1379,6 +1383,29 @@ struct DnaCodec {
                 if (m != 0) return j + static_cast<uint32_t>(__builtin_ctz(m));
             }
         }
+#elif defined(__aarch64__)
+        const uint8x16_t v3 = vdupq_n_u8(3);
+        if (rdir == 1) {
+            const uint8_t* hp = hptr + rpos;
+            for (; j + 16 <= limit; j += 16) {
+                uint8x16_t gt = vcgtq_u8(vld1q_u8(hp + j), v3);
+                if (vmaxvq_u8(gt) != 0) {
+                    uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(gt), 4)), 0);
+                    return j + static_cast<uint32_t>(__builtin_ctzll(m) >> 2);
+                }
+            }
+        } else {
+            static constexpr uint8_t REV_IDX[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+            const uint8x16_t rev_shuf = vld1q_u8(REV_IDX);
+            for (; j + 16 <= limit; j += 16) {
+                uint8x16_t hv = vqtbl1q_u8(vld1q_u8(hptr + rpos - static_cast<int64_t>(j) - 15), rev_shuf);
+                uint8x16_t gt = vcgtq_u8(hv, v3);
+                if (vmaxvq_u8(gt) != 0) {
+                    uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(gt), 4)), 0);
+                    return j + static_cast<uint32_t>(__builtin_ctzll(m) >> 2);
+                }
+            }
+        }
 #endif
         for (; j < limit; ++j) {
             if (hptr[rpos + static_cast<int64_t>(j) * rdir] >= 4) return j;
@@ -1412,6 +1439,34 @@ struct DnaCodec {
                 if (mm != 0) return j + static_cast<uint32_t>(__builtin_ctz(mm));
             }
         }
+#elif defined(__aarch64__)
+        if (rdir == 1) {
+            static constexpr uint8_t LUT_F[16] = {'A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0};
+            const uint8x16_t lut = vld1q_u8(LUT_F);
+            const uint8_t* hp = hptr + rpos;
+            for (; j + 16 <= limit; j += 16) {
+                uint8x16_t exp_ascii = vqtbl1q_u8(lut, vld1q_u8(hp + j));
+                uint8x16_t neq = vmvnq_u8(vceqq_u8(exp_ascii, vld1q_u8(seq + j)));
+                if (vmaxvq_u8(neq) != 0) {
+                    uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(neq), 4)), 0);
+                    return j + static_cast<uint32_t>(__builtin_ctzll(m) >> 2);
+                }
+            }
+        } else {
+            static constexpr uint8_t LUT_R[16] = {'T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0};
+            static constexpr uint8_t REV_IDX[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+            const uint8x16_t lut_rc = vld1q_u8(LUT_R);
+            const uint8x16_t rev_shuf = vld1q_u8(REV_IDX);
+            for (; j + 16 <= limit; j += 16) {
+                uint8x16_t hv = vqtbl1q_u8(vld1q_u8(hptr + rpos - static_cast<int64_t>(j) - 15), rev_shuf);
+                uint8x16_t exp_ascii = vqtbl1q_u8(lut_rc, hv);
+                uint8x16_t neq = vmvnq_u8(vceqq_u8(exp_ascii, vld1q_u8(seq + j)));
+                if (vmaxvq_u8(neq) != 0) {
+                    uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(neq), 4)), 0);
+                    return j + static_cast<uint32_t>(__builtin_ctzll(m) >> 2);
+                }
+            }
+        }
 #endif
         const uint8_t rx = (rdir == 1) ? 0u : 3u;
         for (; j < limit; ++j) {
@@ -1436,6 +1491,14 @@ struct DnaCodec {
             __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hptr + rpos - static_cast<int64_t>(j) - 15));
             __m128i cv = _mm_xor_si128(_mm_shuffle_epi8(hv, rev_shuf), xor3);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_h + j), cv);
+        }
+#elif defined(__aarch64__)
+        static constexpr uint8_t REV_IDX[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+        const uint8x16_t rev_shuf = vld1q_u8(REV_IDX);
+        const uint8x16_t xor3 = vdupq_n_u8(3);
+        for (; j + 16 <= len; j += 16) {
+            uint8x16_t hv = vld1q_u8(hptr + rpos - static_cast<int64_t>(j) - 15);
+            vst1q_u8(dst_h + j, veorq_u8(vqtbl1q_u8(hv, rev_shuf), xor3));
         }
 #endif
         for (; j < len; ++j) dst_h[j] = static_cast<uint8_t>(hptr[rpos - static_cast<int64_t>(j)] ^ 3u);
@@ -1462,6 +1525,27 @@ struct DnaCodec {
                 __m128i cv = _mm_xor_si128(_mm_shuffle_epi8(hv, rev_shuf), xor3);
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_h + j), cv);
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_seq + j), _mm_shuffle_epi8(lut, cv));
+            }
+        }
+#elif defined(__aarch64__)
+        static constexpr uint8_t LUT_D[16] = {'A','C','G','T', 'N',0,0,0, 0,0,0,0, 0,0,0,0};
+        const uint8x16_t lut = vld1q_u8(LUT_D);
+        if (rdir == 1) {
+            const uint8_t* hp = hptr + rpos;
+            for (; j + 16 <= len; j += 16) {
+                uint8x16_t cv = vld1q_u8(hp + j);
+                vst1q_u8(dst_h + j, cv);
+                vst1q_u8(dst_seq + j, vqtbl1q_u8(lut, cv));
+            }
+        } else {
+            static constexpr uint8_t REV_IDX[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+            const uint8x16_t rev_shuf = vld1q_u8(REV_IDX);
+            const uint8x16_t xor3 = vdupq_n_u8(3);
+            for (; j + 16 <= len; j += 16) {
+                uint8x16_t hv = vld1q_u8(hptr + rpos - static_cast<int64_t>(j) - 15);
+                uint8x16_t cv = veorq_u8(vqtbl1q_u8(hv, rev_shuf), xor3);
+                vst1q_u8(dst_h + j, cv);
+                vst1q_u8(dst_seq + j, vqtbl1q_u8(lut, cv));
             }
         }
 #endif

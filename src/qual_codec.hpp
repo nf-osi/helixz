@@ -10,7 +10,11 @@
 #include <atomic>
 #include <thread>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace helixz {
 
@@ -140,6 +144,21 @@ struct FastCDFPool {
                 _mm256_store_si256(reinterpret_cast<__m256i*>(cdf + i), _mm256_add_epi16(v, vstep));
             }
         }
+#elif defined(__aarch64__)
+        uint16x8_t vstep = vdupq_n_u16(step);
+        int start = sym + 1;
+        int vec_idx = start & ~15;
+        int rem = start & 15;
+        if (rem != 0) {
+            uint16x8_t m0 = vld1q_u16(CDF_ADD_MASK[rem]);
+            uint16x8_t m1 = vld1q_u16(CDF_ADD_MASK[rem] + 8);
+            vst1q_u16(cdf + vec_idx,     vaddq_u16(vld1q_u16(cdf + vec_idx),     vandq_u16(m0, vstep)));
+            vst1q_u16(cdf + vec_idx + 8, vaddq_u16(vld1q_u16(cdf + vec_idx + 8), vandq_u16(m1, vstep)));
+            vec_idx += 16;
+        }
+        for (int i = vec_idx; i < st; i += 8) {
+            vst1q_u16(cdf + i, vaddq_u16(vld1q_u16(cdf + i), vstep));
+        }
 #else
         for (int i = sym + 1; i <= nsym; ++i) cdf[i] += step;
 #endif
@@ -157,7 +176,7 @@ struct FastCDFPool {
         update_cdf_only(cdf, sym);
     }
 
-    // Fused 3-table AVX2 update (for Long-Read ONT/PacBio models A, B, C sharing identical step/stride!)
+    // Fused 3-table SIMD update (for Long-Read ONT/PacBio models A, B, C sharing identical step/stride!)
     template <int FIX_STRIDE = 0>
     inline void update_three_s(uint16_t* pA, uint16_t* pB, uint16_t* pC, int sym) {
         const int st = (FIX_STRIDE > 0) ? FIX_STRIDE : stride;
@@ -177,6 +196,27 @@ struct FastCDFPool {
             _mm256_store_si256(reinterpret_cast<__m256i*>(pA + i), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pA + i)), vstep));
             _mm256_store_si256(reinterpret_cast<__m256i*>(pB + i), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pB + i)), vstep));
             _mm256_store_si256(reinterpret_cast<__m256i*>(pC + i), _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(pC + i)), vstep));
+        }
+#elif defined(__aarch64__)
+        uint16x8_t vstep = vdupq_n_u16(step);
+        int start = sym + 1;
+        int vec_idx = start & ~15;
+        int rem = start & 15;
+        if (rem != 0) {
+            uint16x8_t d0 = vandq_u16(vld1q_u16(CDF_ADD_MASK[rem]), vstep);
+            uint16x8_t d1 = vandq_u16(vld1q_u16(CDF_ADD_MASK[rem] + 8), vstep);
+            vst1q_u16(pA + vec_idx,     vaddq_u16(vld1q_u16(pA + vec_idx),     d0));
+            vst1q_u16(pA + vec_idx + 8, vaddq_u16(vld1q_u16(pA + vec_idx + 8), d1));
+            vst1q_u16(pB + vec_idx,     vaddq_u16(vld1q_u16(pB + vec_idx),     d0));
+            vst1q_u16(pB + vec_idx + 8, vaddq_u16(vld1q_u16(pB + vec_idx + 8), d1));
+            vst1q_u16(pC + vec_idx,     vaddq_u16(vld1q_u16(pC + vec_idx),     d0));
+            vst1q_u16(pC + vec_idx + 8, vaddq_u16(vld1q_u16(pC + vec_idx + 8), d1));
+            vec_idx += 16;
+        }
+        for (int i = vec_idx; i < st; i += 8) {
+            vst1q_u16(pA + i, vaddq_u16(vld1q_u16(pA + i), vstep));
+            vst1q_u16(pB + i, vaddq_u16(vld1q_u16(pB + i), vstep));
+            vst1q_u16(pC + i, vaddq_u16(vld1q_u16(pC + i), vstep));
         }
 #else
         for (int i = sym + 1; i <= nsym; ++i) { pA[i] += step; pB[i] += step; pC[i] += step; }
@@ -258,6 +298,23 @@ struct FastCDFPool {
         }
         if (sym >= nsym) sym = nsym - 1;
         if (sym < 0) sym = 0;
+#elif defined(__aarch64__)
+        uint32_t target = rc.get_freq_scaled(total);
+        uint16x8_t vtarget = vdupq_n_u16(static_cast<uint16_t>(target));
+        uint16x8_t v1 = vdupq_n_u16(1);
+        if (code < lo_b) {
+            for (int i = (hint - 1) & ~7; i >= 0; i -= 8) {
+                uint16_t gt_cnt = vaddvq_u16(vandq_u16(vcgtq_u16(vld1q_u16(cdf + i), vtarget), v1));
+                if (gt_cnt < 8) { sym = i + 7 - static_cast<int>(gt_cnt); break; }
+            }
+        } else {
+            for (int i = (hint + 1) & ~7; i < st; i += 8) {
+                uint16_t gt_cnt = vaddvq_u16(vandq_u16(vcgtq_u16(vld1q_u16(cdf + i), vtarget), v1));
+                if (gt_cnt > 0) { sym = i + 7 - static_cast<int>(gt_cnt); break; }
+            }
+        }
+        if (sym >= nsym) sym = nsym - 1;
+        if (sym < 0) sym = 0;
 #else
         uint32_t target = rc.get_freq_scaled(total);
         int lo = (code < lo_b) ? 0 : (hint + 1);
@@ -292,6 +349,15 @@ struct FastCDFPool {
                 sym = i + (__builtin_ctz(mask) >> 1) - 1;
                 break;
             }
+        }
+        if (sym >= nsym) sym = nsym - 1;
+        if (sym < 0) sym = 0;
+#elif defined(__aarch64__)
+        uint16x8_t vtarget = vdupq_n_u16(static_cast<uint16_t>(target));
+        uint16x8_t v1 = vdupq_n_u16(1);
+        for (int i = 0; i < stride; i += 8) {
+            uint16_t gt_cnt = vaddvq_u16(vandq_u16(vcgtq_u16(vld1q_u16(cdf + i), vtarget), v1));
+            if (gt_cnt > 0) { sym = i + 7 - static_cast<int>(gt_cnt); break; }
         }
         if (sym >= nsym) sym = nsym - 1;
         if (sym < 0) sym = 0;

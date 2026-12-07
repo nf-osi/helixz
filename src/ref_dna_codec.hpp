@@ -16,6 +16,8 @@
 #include <mutex>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace helixz {
@@ -1117,6 +1119,19 @@ struct RefPanGraphCodec {
         vmin = _mm_min_epu8(vmin, _mm_srli_si128(vmin, 2));
         vmin = _mm_min_epu8(vmin, _mm_srli_si128(vmin, 1));
         min_ch = static_cast<uint8_t>(_mm_cvtsi128_si32(vmin) & 0xFF);
+#elif defined(__aarch64__)
+        uint8x16_t vmin = vdupq_n_u8(255);
+        const uint8x16_t v48 = vdupq_n_u8(48);
+        for (; j + 16 <= L; j += 16) {
+            uint8x16_t vq = vld1q_u8(q + j);
+            vmin = vminq_u8(vmin, vq);
+            uint8x16_t le = vcleq_u8(vq, v48);
+            if (__builtin_expect(vmaxvq_u8(le) != 0, 0)) {
+                uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(le), 4)), 0);
+                last_lq = static_cast<int>(j) + ((63 - __builtin_clzll(m)) >> 2);
+            }
+        }
+        min_ch = vminvq_u8(vmin);
 #endif
         for (; j < L; ++j) {
             uint8_t c = q[j];
@@ -1134,11 +1149,15 @@ struct RefPanGraphCodec {
             if (ready_ptr->load(std::memory_order_acquire) > ri) return;
 #if defined(__x86_64__) || defined(_M_X64)
             _mm_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
 #endif
         }
         while (ready_ptr->load(std::memory_order_acquire) <= ri) {
 #if defined(__x86_64__) || defined(_M_X64)
             _mm_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
 #endif
         }
     }
@@ -1577,6 +1596,12 @@ struct RefPanGraphCodec {
                             __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + j));
                             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j), _mm_shuffle_epi8(lut_f, hv));
                         }
+#elif defined(__aarch64__)
+                        static constexpr uint8_t LUT_F[16] = {'A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0};
+                        const uint8x16_t lut_f = vld1q_u8(LUT_F);
+                        for (; j + 16 <= L; j += 16) {
+                            vst1q_u8(dst + j, vqtbl1q_u8(lut_f, vld1q_u8(gp + j)));
+                        }
 #endif
                         for (; j < L; ++j) dst[j] = b2c(gp[j]);
                     } else {
@@ -1587,6 +1612,15 @@ struct RefPanGraphCodec {
                         for (; j + 16 <= L; j += 16) {
                             __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp - static_cast<int64_t>(j) - 15));
                             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j), _mm_shuffle_epi8(lut_r, _mm_shuffle_epi8(hv, rev_s)));
+                        }
+#elif defined(__aarch64__)
+                        static constexpr uint8_t LUT_R[16] = {'T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0};
+                        static constexpr uint8_t REV_S[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+                        const uint8x16_t lut_r = vld1q_u8(LUT_R);
+                        const uint8x16_t rev_s = vld1q_u8(REV_S);
+                        for (; j + 16 <= L; j += 16) {
+                            uint8x16_t hv = vld1q_u8(gp - static_cast<int64_t>(j) - 15);
+                            vst1q_u8(dst + j, vqtbl1q_u8(lut_r, vqtbl1q_u8(hv, rev_s)));
                         }
 #endif
                         for (; j < L; ++j) dst[j] = b2c(gp[-static_cast<int64_t>(j)] ^ 3u);

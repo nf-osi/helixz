@@ -3,7 +3,9 @@
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 
 namespace helixz {
 

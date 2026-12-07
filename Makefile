@@ -1,5 +1,6 @@
 CXX := g++
-CXXFLAGS := -O3 -std=c++20 -march=native -flto=auto -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -pthread
+ARCH_FLAGS ?= -march=native
+CXXFLAGS := -O3 -std=c++20 $(ARCH_FLAGS) -flto=auto -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -pthread
 LDLIBS := -lz
 HDRS := src/range_coder.hpp src/fastq_parser.hpp src/header_codec.hpp src/dna_codec.hpp src/qual_codec.hpp src/paq_qual_codec.hpp src/ref_dna_codec.hpp src/bio_lossy.hpp src/stream_io.hpp src/fast_codec.hpp src/helixz_core.hpp
 
@@ -7,6 +8,12 @@ all: helixz
 
 helixz: src/main.cpp $(HDRS)
 	$(CXX) $(CXXFLAGS) src/main.cpp -o helixz $(LDLIBS)
+
+lib: libhelixz.a
+
+libhelixz.a: src/libhelixz.cpp include/helixz.h $(HDRS)
+	$(CXX) -O3 -std=c++20 $(ARCH_FLAGS) -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -pthread -Iinclude -c src/libhelixz.cpp -o src/libhelixz.o
+	ar rcs libhelixz.a src/libhelixz.o
 
 pgo: src/main.cpp $(HDRS)
 	rm -rf /tmp/helixz_pgo

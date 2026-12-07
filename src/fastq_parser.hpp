@@ -6,6 +6,8 @@
 #include <algorithm>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace helixz {
@@ -41,6 +43,16 @@ static inline const uint8_t* find_nl_simd(const uint8_t* p, const uint8_t* end) 
             _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), vnl)));
         if (m != 0) return p + __builtin_ctz(m);
         p += 32;
+    }
+#elif defined(__aarch64__)
+    const uint8x16_t vnl = vdupq_n_u8('\n');
+    while (p + 16 <= end) {
+        uint8x16_t eq = vceqq_u8(vld1q_u8(p), vnl);
+        if (vmaxvq_u8(eq) != 0) {
+            uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            return p + (__builtin_ctzll(m) >> 2);
+        }
+        p += 16;
     }
 #endif
     return static_cast<const uint8_t*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
@@ -172,6 +184,14 @@ inline size_t find_fastq_split_boundary(const uint8_t* data, size_t size, size_t
             _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), vnl)));
         nl_count += static_cast<size_t>(__builtin_popcount(m));
         p += 32;
+    }
+#elif defined(__aarch64__)
+    const uint8x16_t vnl = vdupq_n_u8('\n');
+    const uint8x16_t v1 = vdupq_n_u8(1);
+    while (p + 16 <= lim_ptr) {
+        uint8x16_t eq = vceqq_u8(vld1q_u8(p), vnl);
+        nl_count += static_cast<size_t>(vaddvq_u8(vandq_u8(eq, v1)));
+        p += 16;
     }
 #endif
     while (p < lim_ptr) {

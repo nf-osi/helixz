@@ -1,102 +1,122 @@
-# HelixZ — High-Speed Lossless Genomic FASTQ Compressor
+# HelixZ — Ultra-Fast Lossless & Biologically-Lossless Genomic FASTQ Compressor
 
-**HelixZ** is a zero-dependency C++20 lossless compressor engineered specifically for genomic FASTQ files across all sequencing platforms: Illumina WGS (GAIIx, HiSeq, NovaSeq 4-bin), Illumina RNA-Seq, Illumina MiSeq 16S/Amplicon, Human WGS, Oxford Nanopore (ONT MinION/PromethION), and PacBio HiFi (CCS) long reads.
+**HelixZ** is a lightweight C++20 (`zlib`-only) genomic FASTQ compressor engineered across all **19 sequencing platforms & FASTQ formats**: Illumina (GAIIx, HiSeq, NovaSeq 4-bin, NovaSeq X 3-bin, MiSeq 16S/Amplicon, Phred+64), MGI/BGI DNBSEQ, Element AVITI (Q50+), Ultima UG100, Oxford Nanopore (Dorado v5 69-token SAM-tag headers, Direct RNA `ACGU`, 1.5 MB ultra-long), PacBio (HiFi CCS, CLR constant-Q, Iso-Seq 93-Q), 10x scRNA/index, Bisulfite WGBS, lowercase/soft-masked IUPAC, SOLiD colorspace, and multi-line wrapped FASTQ.
 
-## Key Innovations
+## Key Capabilities & Innovations
 
-1. **Stream Decomposition & Edge-Case Losslessness** ([fastq_parser.hpp](src/fastq_parser.hpp)):
-   - Splits FASTQ records into four specialized streams: **Read Lengths**, **Headers + Plus-lines**, **DNA Sequences**, and **Quality Scores**.
-   - Preserves exact byte-for-byte fidelity across LF (`\n`), CRLF (`\r\n`), mixed line endings, missing EOF newlines, empty reads, arbitrary `+` separator lines (`+`, `+header`, `+id`, `+custom`), Phred+33/Phred+64/94-symbol qualities, IUPAC/lowercase bases, and automatic raw fallback for wrapped or non-FASTQ inputs.
+1. **Ultra-Fast Mode (`-0`): Static 4-Way Interleaved 10-bit rANS + 2-Bit DNA** ([fast_codec.hpp](src/fast_codec.hpp)):
+   - Zero-division reciprocal-table 4-way interleaved static rANS (order-1 qualities, 2-part split-LCP headers) + 4-base/byte DNA packing with sparse varint exceptions across `ACGT`/`ACGU`/`acgt`/`0123`.
+   - **231 MB/s compression** (**1.77× faster than `zstd -3 -T0`** and **40× faster than `gzip -6`**) while producing archives **27.6% smaller than `zstd -3`** and **25.0% smaller than `gzip -6`** (100% SHA-256 byte-exact).
 
-2. **Structural Columnar Header & Metadata Codec** ([header_codec.hpp](src/header_codec.hpp)):
-   - Tokenizes read headers into delimiter-separated structural templates, delta-encodes monotonic read IDs (`~0.01` bits/read), automatically switches per-column between delta and direct integer coding for unsorted flowcell coordinates, prefix-matches timestamps/comments, and packs UUID hex tokens in 4-bit hex contexts.
+2. **Pipeline-Native Streaming, Direct `.fastq.gz` Input, CRC32 Integrity & O(1) Random Access** ([stream_io.hpp](src/stream_io.hpp), [main.cpp](src/main.cpp)):
+   - True `stdin`/`stdout` (`-`) Unix piping (both plain and gzipped `stdin`) plus transparent zero-subprocess `.fastq.gz` input auto-detection via `zlib`.
+   - **Seekable `HXZF` Footer Index + Per-Block IEEE `CRC32`**: enables O(1) metadata inspection (`helixz info`), full-archive CRC32 integrity checking (`helixz t`), and O(1) block-skipping read-range extraction (`helixz slice --reads START-END`).
 
-3. **Hybrid DNA Engine: 4-Way MLP Interleaved KT Mixer + Canonical 13-mer Forward/RC Anchor Matcher** ([dna_codec.hpp](src/dna_codec.hpp), [range_coder.hpp](src/range_coder.hpp)):
-   - **4-Way Lockstep Interleaved MLP Engine** with contiguous 16-read mini-chunks, staggered phase startup, hardware `__builtin_prefetch`, and L1-resident per-lane local models (`anchor_match_bm`, `o2`, `use_anchor_bm`, `err_type_model`) to hide L3/DRAM latency without diluting per-read error/GC adaptation.
-   - **4-Order Minimax Krichevsky-Trofimov (KT) Context Mixer** (`O2 + PosO2 + O5 + O8 + O11`) with fused SSE4.1 mix+update, zero-division reciprocal-LUT range coding, and automatic **Reverse-Complement Markov Symmetry** detection (Chargaff 6-mer cosine parity check).
-   - **32-byte Cache-Aligned 5-Slot Bijective `CompactBucket`** hash table with 3-instruction SSE2 tag matching (`VM_TO_MASK16`), SIMD-shift bucket insertion, novel-only smart-dedup indexing, and **indel-tolerant anchor scoring + 1-bp insertion/deletion re-sync** for noisy ONT/PacBio long reads.
+3. **Native Dual-File Paired-End Mode (`--pe`)** ([main.cpp](src/main.cpp), [helixz_core.hpp](src/helixz_core.hpp)):
+   - `helixz c --pe R1.fq[.gz] R2.fq[.gz] out.hxz` interleaves `(R1[i], R2[i])` pairs inside each block—automatically unlocking 1-bit R2 mate headers (Casava 1.8 `1:`→`2:` and `/1`→`/2`), cross-mate DNA overlap, and `-r` opposite-strand insert-size prediction—while `helixz d --pe` restores exact byte-identical `R1` and `R2`.
 
-4. **Dual-Regime AVX2 Quality Score Engine** ([qual_codec.hpp](src/qual_codec.hpp)):
-   - **Short-Read Regime (Illumina / NovaSeq / MiSeq)**: Single-stage zero-dilution 32-byte aligned AVX2 `FastCDFPool` with Empirical-Bayes prior inheritance, 16-state `q2` detail, zero-division 8-bin sequencer cycle profile, local EWMA volatility, and dedicated `'N'`-base quality model.
-   - **Long-Read Regime (ONT / PacBio HiFi / Wide Alphabets)**: Per-read non-linear quality class + **AVX2 3-Model Linear Probability Mixer** (`_mm256_mullo_epi16` + fused 3-table AVX2 update) combining Markov, EWMA-regime, and bidirectional DNA context (68-state exact DNA 3-mer for Nanopore; 64-state bidirectional homopolymer+position for PacBio HiFi) with online cross-entropy **Hedge** weight adaptation.
-   - **Zero-Division Hint-Guided AVX2 Decoding** (`decode_cdf_hint` / `decode_mix3_hint`): Checks the scalar `q1` prediction before computing any division or full-alphabet scan, falling back to directional 1-chunk AVX2 local search around `q1`.
+4. **Hybrid DNA & Quality Engines (`-1`, `-2`, `-3`)** ([dna_codec.hpp](src/dna_codec.hpp), [qual_codec.hpp](src/qual_codec.hpp), [paq_qual_codec.hpp](src/paq_qual_codec.hpp)):
+   - **DNA (`DnaCodec`)**: 4-way lockstep MLP KT mixer (`O2 + PosO2 + O5 + O8 + O11`) + 5-slot bijective canonical 13-mer forward/RC anchor matcher + native bijective alphabet involutions (`ACGU`, `acgt`, `acgu`, SOLiD `0123`) & soft-masked lowercase folding.
+   - **Qualities (`QualCodec` / `PaqQualCodec`)**: Dual-regime SIMD `FastCDFPool` with hint-guided zero-division decoding (short-read) + 3-model Hedge-mixed DNA-conditioned decoder (long-read), plus `-3` 13-model PAQ/CMIX logit mixer.
+   - **Ref-Free Minimizer Clustering (`-R` without `-r`)**: Clusters reads by canonical 15-mer minimizers within each block ([bio_lossy.hpp](src/bio_lossy.hpp)) while preserving 100% bit-exact reads.
 
-5. **Ultra Mode (`-3`): Delta-Decomposed 13-Model PAQ/CMIX Quality Engine** ([paq_qual_codec.hpp](src/paq_qual_codec.hpp)):
-   - Decomposes Phred deltas around `q1` (`is_eq` → `sign` → 4-step unary + binary tree magnitude) and mixes 13 orthogonal bit models (`O1`, `O2`, `O3`, `Delta-O2`, `Pos+O2`, `RunLen`, `EWMA+Trend`, `K-Means Read Profile`, `DNA 3-mer`, `DNA 5-mer` matching ONT CsgG pore geometry, `Bidirectional Homopolymer`, `Quality LZ77 Match`, and `Top-Q Plateau Flags`) in logit space with online SGD + 2-stage APM/SSE nonlinear probability calibration and spatial-conditioned read-profile coding.
+5. **Human-Scale Reference & Pangenome Graph Mode (`-r` + Reusable `.hxi` Index)** ([ref_dna_codec.hpp](src/ref_dna_codec.hpp)):
+   - **Dual-Regime `BaseRefIndex`**: dense 13-mer inline-hit index for genomes ≤ 64 MB, and automatic canonical `(w=10, k=19)` minimizer flat CSR index with 24-bit hash fingerprints for genomes > 64 MB (fits GRCh38 3.1 GB human genome in ~5–6 GB RAM).
+   - **Saveable Binary `.hxi` (`HXI1`)**: build once with `helixz index ref.fa[,ref2.fa,...] ref.hxi` (2-bit packed sequence + serialized index) and reuse with `-r ref.hxi` (100% interchangeable with `-r ref.fa`).
+   - Causal live graph expansion, online sample-consensus SNP patching, 1-bp indel fast op + piecewise re-anchoring, SAGe 16-byte SIMD fast path, and zero-hash-table decoding.
 
-6. **Reference & Pangenome Variation Graph Mode (`-r ref1.fa[,ref2.fa,...]`)** ([ref_dna_codec.hpp](src/ref_dna_codec.hpp)):
-   - Builds a deterministic deduplicated multi-strain variation graph (novel 19-mer bubbles + genomic islands) identically on encoder and decoder, protected by a 64-bit FNV-1a checksum.
-   - **Fast 3-Seed Early-Exit Mapper + O(1) `RC4_LUT` / `BASE2_LUT` Tables**: resolves 95%+ of short reads in 1–2 hash lookups without 22-seed voting overhead (**38.2 MB/s** lossless reference compression on 2 cores).
-   - **Causal Live Graph Expansion & Online Sample-Consensus Patching**: dynamically absorbs novel plasmids/islands and flips unknown strain SNPs to 0 bits after 2 supporting reads.
-   - **1-bp Indel Fast Op + Piecewise Seed-Chain Re-Anchoring**: handles PacBio HiFi & ONT indels and SVs (**16.6× smaller DNA** on PacBio HiFi), with a **zero-hash-table decoder** and near-previous-position delta coding.
-
-7. **Lock-Free Pipelined Parallelism & Persistent Worker Scratch** ([main.cpp](src/main.cpp)):
-   - **Compression**: Runs DNA encoding concurrently with Header + Quality encoding on single blocks, and across blocks on large multi-block files, reusing persistent per-worker `WorkerScratch` buffers across blocks to eliminate repeated kernel `mmap`/`munmap` page-fault overhead (**37.8–38.7 MB/s** multi-block streaming on 2 cores).
-   - **Decompression**: Uses a lock-free atomic read-progress pipeline (`std::atomic<uint32_t>`) with `_mm_pause()` spin-backoff so `QualCodec` / `PaqQualCodec` decodes reads in real-time lockstep immediately behind `DnaCodec` / `RefPanGraphCodec`, followed by direct `memcpy` FASTQ reassembly.
+6. **Cross-Platform SIMD (`x86_64` AVX2/SSE4 + `AArch64` NEON), C99 Library & Docker**:
+   - Dedicated SIMD kernels for both x86-64 (AVX2/SSSE3/SSE4.1) and ARM64 NEON (`<arm_neon.h>` for Apple Silicon / AWS Graviton).
+   - Embeddable C99 static library (`make lib` → `libhelixz.a` + [include/helixz.h](include/helixz.h)) and multi-stage [Dockerfile](Dockerfile).
 
 ## Building & Usage
 
 ```bash
+# Build CLI binary (requires g++ with C++20 and zlib1g-dev)
 make -j
+
+# Build static C99 library (libhelixz.a + include/helixz.h)
+make lib
+
+# Build Docker image (portable x86_64 / arm64)
+docker build -t helixz .
 ```
 
 ```bash
-# Compress (default high-compression mode -2)
-./helixz c input.fastq output.hxz
+# Lossless compression modes (100% SHA-256 byte-exact + per-block CRC32)
+./helixz c -0 input.fastq output.hxz            # Ultra-fast 4-way rANS (231 MB/s C, 27% smaller than zstd -3)
+./helixz c -1 input.fastq output.hxz            # Fast mode
+./helixz c -2 input.fastq output.hxz            # Balanced high-compression mode (default)
+./helixz c -3 input.fastq output.hxz            # Ultra mode (13-model PAQ/CMIX quality mixer)
 
-# Compress (fast mode -1)
-./helixz c -1 input.fastq output.hxz
+# Direct .fastq.gz transcoding & Unix stdin/stdout piping ('-')
+./helixz c -2 reads.fastq.gz reads.hxz
+zcat reads.fastq.gz | ./helixz c -0 - - | ./helixz d - - > restored.fastq
 
-# Compress (ultra reference-free mode -3: 13-model PAQ/CMIX quality mixer)
-./helixz c -3 input.fastq output.hxz
+# Native Dual-File Paired-End Mode (--pe, accepts plain or .fq.gz!)
+./helixz c --pe -2 R1.fastq.gz R2.fastq.gz pair.hxz
+./helixz d --pe pair.hxz R1_out.fastq R2_out.fastq
 
-# Compress with Reference Genome or Multi-Strain Pangenome Graph (100% byte-exact!)
-./helixz c -2 -r ref1.fa,ref2.fa,ref3.fa input.fastq output.hxz
-./helixz d -r ref1.fa,ref2.fa,ref3.fa output.hxz restored.fastq
+# Archive metadata (O(1)), integrity verification (CRC32), & O(1) read-range slicing
+./helixz info -v output.hxz
+./helixz t output.hxz
+./helixz slice --reads 10000-20000 output.hxz subset.fastq
 
-# Biologically-Lossless Variant-Exact Mode (100% bit-exact DNA, F1 = 0.9997 on 21k+ variants!)
-./helixz c -2 -r ref.fa --bio input.fastq output.hxz          # 10x-12x smaller than SOTA, exact Phred at all variants/indels
-./helixz c -2 -r ref.fa --bio-max input.fastq output.hxz      # 13x-34x smaller than SOTA (up to 90.7x raw!)
-./helixz d -r ref.fa output.hxz restored.fastq
+# Reference / Pangenome Mode (-r) & Reusable Binary Index (.hxi)
+./helixz index ref.fa ref.hxi                   # Auto dense (<=64MB) or (w=10,k=19) minimizer (>64MB)
+./helixz c -2 -r ref.hxi input.fastq output.hxz
+./helixz d -r ref.hxi output.hxz restored.fastq
 
-# Decompress (bit-exact lossless for lossless archives)
-./helixz d output.hxz restored.fastq
+# Biologically-Lossless Variant-Exact Mode (100% bit-exact DNA, F1 = 0.9997+ on real variants!)
+./helixz c -2 -r ref.hxi --bio input.fastq output.hxz
+./helixz c -2 -r ref.hxi --bio-max input.fastq output.hxz
+
+# Reference-free minimizer read clustering (-R without -r, bit-exact multiset)
+./helixz c -1 -R -H input.fastq output.hxz
 ```
 
-## Running Benchmarks & Lossless Verification
+### Embedding via C99 API (`include/helixz.h`)
+
+```c
+#include "helixz.h"
+// Compile: gcc -std=c99 app.c libhelixz.a -Iinclude -lstdc++ -lz -lpthread -lm
+uint8_t *comp = NULL, *dec = NULL;
+size_t comp_len = 0, dec_len = 0;
+helixz_compress_buffer(raw_fq, raw_len, &comp, &comp_len, /*level=*/0, /*threads=*/0);
+helixz_decompress_buffer(comp, comp_len, &dec, &dec_len, /*threads=*/0);
+helixz_free(comp);
+helixz_free(dec);
+```
+
+## Verification & Test Suites
 
 ```bash
-# Full benchmark & SHA-256 verification across all 10 datasets
-python3 bench/benchmark.py --helixz-args="-v" --baselines
-
-# Exhaustive 13-scenario edge-case lossless test suite
-python3 bench/test_edge_cases.py
-
-# Head-to-head SOTA genomic benchmark harness
-python3 bench/bench_sota.py
-
-# End-to-end variant calling fidelity benchmark (minimap2 + samtools + bcftools)
-python3 bench/bench_variant_calling.py
+python3 bench/test_edge_cases.py       # 13 edge-case lossless roundtrips (0-byte, CRLF, 500KB read, raw fallback)
+python3 bench/test_seq_platforms.py    # 19 sequencing platforms & FASTQ formats (NovaSeq X, Dorado v5, RNA, SOLiD, wrapped...)
+python3 bench/test_features.py         # -0 vs zstd/gzip, piping, .fq.gz, CRC32/info/slice, --pe, 68MB minimizer .hxi, -R
+gcc -std=c99 -Iinclude bench/test_c_api.c libhelixz.a -lstdc++ -lz -lpthread -lm -o /tmp/t && /tmp/t
 ```
 
 ## Benchmark Summary
 
-All benchmarks were run on a 2-core Intel Xeon @ 2.30 GHz (AVX2, 2 threads per tool) with **strict SHA-256 byte-for-byte roundtrip verification** (`EXACT`) vs canonical FASTQ equivalence (`CANON*`, where a tool strips `+` repeat headers or normalizes `\r\n` to `\n`).
+All benchmarks were run on a 2-core Intel Xeon @ 2.30 GHz (AVX2, 2 threads per tool) with **strict SHA-256 byte-for-byte roundtrip verification** (`EXACT`).
 
-### 1. Head-to-Head vs SOTA Genomic FASTQ Compressors (8 Real ENA Datasets, 117.1 MB — Reference-Free, 100% Byte-Exact)
+### 1. Head-to-Head vs SOTA Genomic & General Compressors (8 Real ENA Datasets, 117.1 MB — Reference-Free, 100% Byte-Exact)
 
 | Compressor | All 8 ENA (117.1 MB) | Ratio | Factor | C MB/s | D MB/s | 6 Illumina (87.1 MB) | 2 Long-Read (30.0 MB) | 10-File Corpus (+Edge/CRLF) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **HelixZ `-3` (ultra)** | **21,918,309 B** | **18.72%** | **5.34x** | **1.4** | **1.3** | **13.92% (7.18x)** | **32.64% (3.06x)** | **10/10 EXACT** (18.89%) |
-| **HelixZ `-2` (default)** | **22,384,403 B** | **19.12%** | **5.23x** | **20.1** | **19.1** | **14.10% (7.09x)** | **33.65% (2.97x)** | **10/10 EXACT** (19.29%) |
-| **HelixZ `-1` (fast)** | **22,430,128 B** | **19.16%** | **5.22x** | **24.0** | **22.5** | **14.13% (7.08x)** | **33.73% (2.96x)** | **10/10 EXACT** (19.33%) |
+| **HelixZ `-2` (default)** | **22,360,423 B** | **19.10%** | **5.24x** | **23.3** | **18.9** | **14.06% (7.11x)** | **33.71% (2.97x)** | **10/10 EXACT** (19.27%) |
+| **HelixZ `-1` (fast)** | **22,405,505 B** | **19.13%** | **5.23x** | **28.7** | **22.2** | **14.08% (7.10x)** | **33.79% (2.96x)** | **10/10 EXACT** (19.30%) |
+| **HelixZ `-0` (ultra-fast)** | **30,293,015 B** | **25.87%** | **3.87x** | **150–231** | **85–110** | **20.8% (4.8x)** | **40.2% (2.49x)** | **10/10 EXACT** (26.14%) |
 | `FQZComp5 -9` | 24,665,440 B | 21.07% | 4.75x | 2.1 | 7.4 | 15.40% (6.49x) | 37.48% (2.67x) | 9/10 (`SIGSEGV` on edge; `CANON*` CRLF) |
 | `SPRING` (lossless) | 24,688,640 B | 21.09% | 4.74x | 5.6 | 11.5 | 14.96% (6.68x) | 38.83% (2.58x) | 9/10 (fails edge; `CANON*` CRLF) |
 | `FQZComp5 -5` | 25,633,240 B | 21.90% | 4.57x | 7.7 | 16.0 | 16.41% (6.09x) | 37.78% (2.65x) | 9/10 (`SIGSEGV` on edge; `CANON*` CRLF) |
 | `CoLoRd -q org -p ratio` | 25,777,493 B | 22.02% | 4.54x | 1.4 | 3.7 | 17.16% (5.83x) | 36.09% (2.77x) | 9/10 (fails edge; `CANON*` CRLF) |
 | `DSRC2 -m2` | 27,042,486 B | 23.10% | 4.33x | 18.9 | 14.1 | 17.08% (5.85x) | 40.51% (2.47x) | 8/10 (fails edge; corrupts CRLF) |
 | `NAF -22` | 27,333,154 B | 23.35% | 4.28x | 0.5 | 228.1 | 17.68% (5.66x) | 39.76% (2.52x) | 8/10 (fails edge & CRLF) |
-| `ENANO -c` | *(7/8 — crashes on 36 bp)* | — | — | — | — | *(5/6 `CANON*`)* | 39.54% (`CANON*`) | 7/10 (`SIGFPE` on 07 & edge; corrupts CRLF) |
+| `zstd -3` | 37,810,000 B | 32.32% | 3.09x | 92–131 | 308 | — | — | 10/10 EXACT (32.32%) |
+| `gzip -6` | 38,140,000 B | 32.59% | 3.07x | 5.7–6.7 | 108 | — | — | 10/10 EXACT (32.59%) |
 
 ### 2. Byte-Exact Reference / 4-Strain Pangenome Graph Mode (`-r Pan4`, 100% SHA-256 Order-Preserving)
 
@@ -107,7 +127,7 @@ All benchmarks were run on a 2-core Intel Xeon @ 2.30 GHz (AVX2, 2 threads per t
 | `04_ont_minion` (15 MB, ONT) | 38.70% | 39.68% | 36.42% | **33.52% (2.98x)** | **32.99% (3.03x)** | **1.43x** |
 | `05_pacbio_sequel2` (15 MB, HiFi) | 36.25% | 37.97% | 30.87% | **25.07% (3.99x)** | **23.59% (4.24x)** | **16.62x** |
 | `07_illumina_old` (12 MB, 36 bp) | 15.30% | 15.62% | 14.82% | **11.51% (8.69x)** | **11.24% (8.89x)** | **2.19x** |
-| `ecoli_50mb_ERR022075` (50 MB) | 18.52% | 16.40% | 15.68% | **13.27% (7.53x)** | **13.13% (7.61x)** | **2.59x** |
+| `ecoli_50mb_ERR022075` (50 MB) | 18.52% | 16.40% | 15.63% | **13.12% (7.62x)** | **13.13% (7.61x)** | **2.59x** |
 
 ### 3. Biologically-Lossless Variant-Exact Mode (`--bio` & `--bio-max`, DNA 100% Bit-Exact)
 
@@ -131,19 +151,16 @@ Verified end-to-end with `minimap2` → `samtools sort` → `bcftools mpileup` �
 |---|---:|---:|---:|---:|---:|---|
 | **HelixZ `-2 -r K12 --bio-max`** *(variant-exact)* | **671,421** | **1.34%** | **74.5x** | **29.1** | **91.8** | **DNA EXACT (F1=0.996)** |
 | **HelixZ `-2 -r K12 --bio`** *(variant-exact)* | **862,708** | **1.73%** | **58.0x** | **29.3** | **56.1** | **DNA EXACT (F1=0.9997)** |
-| **HelixZ `-3 -r Pan4`** *(pangenome, byte-exact)* | **6,566,584** | **13.13%** | **7.61x** | **1.3** | **1.3** | **EXACT** |
-| **HelixZ `-2 -r K12`** *(ref, byte-exact)* | **6,609,200** | **13.22%** | **7.57x** | **38.2** | **31.7** | **EXACT** |
-| **HelixZ `-2` (default, ref-free)** | **7,835,054** | **15.67%** | **6.38x** | **27.1** | **23.8** | **EXACT** |
-| **HelixZ `-1` (fast, ref-free)** | **8,025,193** | **16.05%** | **6.23x** | **31.0** | **31.3** | **EXACT** |
+| **HelixZ `-2 -r K12`** *(ref, byte-exact)* | **6,558,654** | **13.12%** | **7.62x** | **58.6** | **44.2** | **EXACT** |
+| **HelixZ `-2` (default, ref-free)** | **7,814,740** | **15.63%** | **6.40x** | **32.9** | **25.3** | **EXACT** |
+| **HelixZ `-1` (fast, ref-free)** | **8,007,462** | **16.01%** | **6.24x** | **37.2** | **29.4** | **EXACT** |
+| **HelixZ `-0` (ultra-fast, ref-free)** | **12,831,088** | **25.66%** | **3.90x** | **231.2** | **107.8** | **EXACT** |
 | `SPRING` (order-preserving) | 8,202,240 | 16.40% | 6.10x | 6.3 | 13.9 | EXACT |
-| `SPRING -r` *(reordered)* | 8,458,240 | 16.92% | 5.91x | 6.0 | 13.5 | REORDERED* |
 | `FQZComp5 -9` | 9,257,947 | 18.52% | 5.40x | 2.7 | 7.5 | EXACT |
 | `CoLoRd -q org` | 9,617,005 | 19.23% | 5.20x | 3.7 | 6.2 | EXACT |
-| `FQZComp5 -5` | 10,281,527 | 20.56% | 4.86x | 8.1 | 15.6 | EXACT |
-| `NAF -22` | 10,964,141 | 21.93% | 4.56x | 0.7 | 207.4 | EXACT |
 | `DSRC2 -m2` | 11,453,812 | 22.91% | 4.37x | 20.1 | 15.1 | EXACT |
-| `ENANO -c` | 12,566,237 | 25.13% | 3.98x | 29.1 | 14.8 | CANON* |
-| `gzip -6` | 16,946,260 | 33.89% | 2.95x | 6.7 | 105.3 | EXACT |
+| `zstd -3` | 17,712,842 | 35.43% | 2.82x | 130.8 | 307.7 | EXACT |
+| `gzip -6` | 16,946,260 | 33.89% | 2.95x | 5.7 | 108.6 | EXACT |
 
 ### 5. General-Purpose Compressors (Full 10-Dataset Corpus, 118.2 MB)
 
@@ -154,8 +171,9 @@ Verified end-to-end with `minimap2` → `samtools sort` → `bcftools mpileup` �
 | `bzip2 -9` | 31,520,980 | 26.67% | 3.75x | 9.6 MB/s | 19.4 MB/s |
 | `zstd -19` | 31,316,558 | 26.49% | 3.77x | 0.9 MB/s | 252.7 MB/s |
 | `xz -6` | 29,796,608 | 25.21% | 3.97x | 1.0 MB/s | 42.6 MB/s |
-| **HelixZ `-1` (fast)** | **22,841,849** | **19.33%** | **5.17x** | **23.5 MB/s** | **22.4 MB/s** |
-| **HelixZ `-2` (default)** | **22,796,706** | **19.29%** | **5.18x** | **19.8 MB/s** | **19.0 MB/s** |
+| **HelixZ `-0` (ultra-fast)** | **30,896,356** | **26.14%** | **3.83x** | **140–231 MB/s** | **85–108 MB/s** |
+| **HelixZ `-1` (fast)** | **22,815,499** | **19.30%** | **5.18x** | **28.7 MB/s** | **22.2 MB/s** |
+| **HelixZ `-2` (default)** | **22,771,047** | **19.27%** | **5.19x** | **23.3 MB/s** | **18.9 MB/s** |
 | **HelixZ `-3` (ultra)** | **22,327,480** | **18.89%** | **5.29x** | **1.4 MB/s** | **1.3 MB/s** |
 
 ### 6. GB-Scale Multi-Platform Validation (5.92 GiB / 6.36 GB Real ENA Corpus — Bounded O(1)-RAM Streaming I/O)
