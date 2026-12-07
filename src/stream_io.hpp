@@ -12,6 +12,7 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -27,6 +28,59 @@ static constexpr uint32_t FFLAG_PE_INTERLEAVED = 1u << 0;
 static constexpr uint32_t FFLAG_HAS_REF        = 1u << 1;
 static constexpr uint32_t FFLAG_LOSSY_BIO      = 1u << 2;
 static constexpr uint32_t FFLAG_FAST0          = 1u << 3;
+static constexpr uint32_t FFLAG_FMT_VCF        = 1u << 4;
+static constexpr uint32_t FFLAG_FMT_BAM        = 1u << 5;
+
+enum class InputFormat : uint8_t {
+    FASTQ = 0,
+    VCF   = 1,
+    BAM   = 2,
+    CRAM  = 3
+};
+
+static inline bool ends_with_ci(const std::string& s, const std::string& suf) {
+    if (s.size() < suf.size()) return false;
+    size_t off = s.size() - suf.size();
+    for (size_t i = 0; i < suf.size(); ++i) {
+        char a = s[off + i], b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static inline bool is_cram_magic(const uint8_t* p, size_t n) {
+    return p && n >= 4 && p[0] == 'C' && p[1] == 'R' && p[2] == 'A' && p[3] == 'M';
+}
+
+static inline bool is_bam_magic(const uint8_t* p, size_t n) {
+    return p && n >= 4 && p[0] == 'B' && p[1] == 'A' && p[2] == 'M' && p[3] == 1;
+}
+
+static inline bool is_vcf_magic(const uint8_t* p, size_t n) {
+    if (!p || n < 6) return false;
+    if (n >= 16 && std::memcmp(p, "##fileformat=VCF", 16) == 0) return true;
+    if (n >= 7 && std::memcmp(p, "#CHROM\t", 7) == 0) return true;
+    if (n >= 2 && p[0] == '#' && p[1] == '#') {
+        // Scan first 4 KB for #CHROM\t header line
+        size_t lim = std::min<size_t>(n, 4096);
+        for (size_t i = 0; i + 7 <= lim; ++i) {
+            if (p[i] == '#' && (i == 0 || p[i - 1] == '\n') && std::memcmp(p + i, "#CHROM\t", 7) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static inline bool is_cram_file(const std::string& path) {
+    if (path == "-") return false;
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    uint8_t m[4] = {};
+    bool ok = (std::fread(m, 1, 4, fp) == 4) && is_cram_magic(m, 4);
+    std::fclose(fp);
+    return ok;
+}
 
 // Fast chunked IEEE CRC32 via zlib (handles buffers > 4 GB safely)
 static inline uint32_t crc32_buf(const uint8_t* data, size_t len) {
@@ -46,7 +100,7 @@ struct FooterBlockEntry {
     uint32_t comp_sz = 0;     // compressed block payload bytes
     uint32_t crc32_raw = 0;   // IEEE CRC32 of decompressed block bytes (0 if unchecked)
     uint64_t raw_bytes = 0;   // uncompressed block bytes
-    uint64_t num_reads = 0;   // FASTQ records in this block
+    uint64_t num_reads = 0;   // records (reads / alignments / variants) in this block
     uint64_t total_bases = 0; // DNA bases in this block
 };
 
@@ -191,7 +245,7 @@ struct MMapFile {
     ~MMapFile() { close_now(); }
 };
 
-// Transparent input reader supporting plain files, .fastq.gz files, and stdin ("-") (plain or gzipped!)
+// Transparent input reader supporting plain files, .gz/.bam (BGZF) files, and stdin ("-") (plain or gzipped!)
 struct TransparentReader {
     gzFile gz = nullptr;
 
@@ -212,6 +266,21 @@ struct TransparentReader {
         }
         ::gzbuffer(gz, 1 << 20);
         return true;
+    }
+
+    bool open_fd(int fd) {
+        close();
+#if defined(__unix__) || defined(__APPLE__)
+        int dup_fd = ::dup(fd);
+        if (dup_fd < 0) return false;
+        gz = ::gzdopen(dup_fd, "rb");
+        if (!gz) { ::close(dup_fd); return false; }
+        ::gzbuffer(gz, 1 << 20);
+        return true;
+#else
+        (void)fd;
+        return false;
+#endif
     }
 
     size_t read(uint8_t* dst, size_t n) {
@@ -236,7 +305,7 @@ struct TransparentReader {
     ~TransparentReader() { close(); }
 };
 
-// Non-zero-initializing output buffer for FASTQ decompression (avoids 50+ MB redundant memset(0)!)
+// Non-zero-initializing output buffer for FASTQ/BAM/VCF decompression (avoids redundant memset(0)!)
 struct RawBuffer {
     std::unique_ptr<uint8_t[]> ptr;
     size_t sz = 0;
@@ -264,5 +333,200 @@ static inline bool write_all_fp(std::FILE* fp, const void* buf, size_t n) {
 static inline bool read_exact_fp(std::FILE* fp, void* buf, size_t n) {
     return n == 0 || std::fread(buf, 1, n, fp) == n;
 }
+
+// Native spec-compliant BGZF (Blocked GNU Zip Format, SAMv1 §4.1) writer using zlib only!
+// Produces standard .bam and .vcf.gz files indexable by samtools / tabix.
+struct BgzfWriter {
+    static constexpr size_t MAX_BLOCK = 65280;
+    std::FILE* fp = nullptr;
+    bool owns_fp = false;
+    int level = 4;
+    z_stream zs{};
+    bool zs_init = false;
+    std::vector<uint8_t> pending;
+    std::vector<uint8_t> comp_buf;
+
+    bool init(std::FILE* target_fp, bool take_ownership = false, int zlevel = 4) {
+        fp = target_fp;
+        owns_fp = take_ownership;
+        level = zlevel;
+        pending.clear();
+        pending.reserve(MAX_BLOCK);
+        comp_buf.resize(65536 + 64);
+        std::memset(&zs, 0, sizeof(zs));
+        if (::deflateInit2(&zs, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            return false;
+        }
+        zs_init = true;
+        return true;
+    }
+
+    bool flush_chunk(const uint8_t* src, size_t len) {
+        if (len == 0) return true;
+        ::deflateReset(&zs);
+        zs.next_in = const_cast<Bytef*>(src);
+        zs.avail_in = static_cast<uInt>(len);
+        zs.next_out = comp_buf.data() + 18;
+        zs.avail_out = static_cast<uInt>(comp_buf.size() - 26);
+        int ret = ::deflate(&zs, Z_FINISH);
+        if (ret != Z_STREAM_END) return false;
+        size_t csz = static_cast<size_t>(zs.total_out);
+        size_t bsize = 18 + csz + 8;
+        if (bsize > 65536) return false;
+        uint8_t* h = comp_buf.data();
+        h[0] = 31; h[1] = 139; h[2] = 8; h[3] = 4; // ID1, ID2, CM=DEFLATE, FLG=FEXTRA
+        h[4] = h[5] = h[6] = h[7] = 0;             // MTIME
+        h[8] = 0; h[9] = 255;                      // XFL, OS
+        h[10] = 6; h[11] = 0;                      // XLEN = 6
+        h[12] = 'B'; h[13] = 'C';                  // SI1, SI2
+        h[14] = 2; h[15] = 0;                      // SLEN = 2
+        uint16_t bsize_m1 = static_cast<uint16_t>(bsize - 1);
+        std::memcpy(h + 16, &bsize_m1, 2);
+
+        uint32_t crc = static_cast<uint32_t>(::crc32(::crc32(0L, Z_NULL, 0), src, static_cast<uInt>(len)));
+        uint32_t isize = static_cast<uint32_t>(len);
+        std::memcpy(h + 18 + csz, &crc, 4);
+        std::memcpy(h + 18 + csz + 4, &isize, 4);
+        return write_all_fp(fp, h, bsize);
+    }
+
+    bool write(const uint8_t* data, size_t len) {
+        if (!zs_init || !fp) return false;
+        while (len > 0) {
+            if (pending.empty() && len >= MAX_BLOCK) {
+                if (!flush_chunk(data, MAX_BLOCK)) return false;
+                data += MAX_BLOCK;
+                len -= MAX_BLOCK;
+            } else {
+                size_t take = std::min(len, MAX_BLOCK - pending.size());
+                pending.insert(pending.end(), data, data + take);
+                data += take;
+                len -= take;
+                if (pending.size() == MAX_BLOCK) {
+                    if (!flush_chunk(pending.data(), pending.size())) return false;
+                    pending.clear();
+                }
+            }
+        }
+        return true;
+    }
+
+    bool finish() {
+        bool ok = true;
+        if (zs_init && fp) {
+            if (!pending.empty()) {
+                ok = flush_chunk(pending.data(), pending.size());
+                pending.clear();
+            }
+            if (ok) {
+                static constexpr uint8_t BGZF_EOF[28] = {
+                    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+                    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00
+                };
+                ok = write_all_fp(fp, BGZF_EOF, sizeof(BGZF_EOF));
+            }
+            if (owns_fp) {
+                if (std::fclose(fp) != 0) ok = false;
+            } else {
+                if (std::fflush(fp) != 0) ok = false;
+            }
+            fp = nullptr;
+        }
+        if (zs_init) {
+            ::deflateEnd(&zs);
+            zs_init = false;
+        }
+        return ok;
+    }
+
+    ~BgzfWriter() {
+        if (zs_init) finish();
+    }
+};
+
+// Shell-free POSIX pipe + fork + execvp bridge (used for streaming CRAM <-> uncompressed BAM via samtools)
+struct SafeSubprocessPipe {
+    std::FILE* fp = nullptr;
+#if defined(__unix__) || defined(__APPLE__)
+    pid_t pid = -1;
+#endif
+
+    bool open_read(const std::vector<std::string>& args) {
+        return open_impl(args, true);
+    }
+
+    bool open_write(const std::vector<std::string>& args) {
+        return open_impl(args, false);
+    }
+
+    bool open_impl(const std::vector<std::string>& args, bool read_mode) {
+#if defined(__unix__) || defined(__APPLE__)
+        if (args.empty()) return false;
+        int pfd[2];
+        if (::pipe(pfd) != 0) return false;
+        pid_t child = ::fork();
+        if (child < 0) {
+            ::close(pfd[0]); ::close(pfd[1]);
+            return false;
+        }
+        if (child == 0) {
+            if (read_mode) {
+                ::close(pfd[0]);
+                ::dup2(pfd[1], STDOUT_FILENO);
+                ::close(pfd[1]);
+            } else {
+                ::close(pfd[1]);
+                ::dup2(pfd[0], STDIN_FILENO);
+                ::close(pfd[0]);
+            }
+            std::vector<char*> argv_c;
+            argv_c.reserve(args.size() + 1);
+            for (const auto& s : args) argv_c.push_back(const_cast<char*>(s.c_str()));
+            argv_c.push_back(nullptr);
+            ::execvp(argv_c[0], argv_c.data());
+            ::_exit(127);
+        }
+        pid = child;
+        if (read_mode) {
+            ::close(pfd[1]);
+            fp = ::fdopen(pfd[0], "rb");
+            if (!fp) { ::close(pfd[0]); return false; }
+        } else {
+            ::close(pfd[0]);
+            fp = ::fdopen(pfd[1], "wb");
+            if (!fp) { ::close(pfd[1]); return false; }
+        }
+        std::setvbuf(fp, nullptr, _IOFBF, 1 << 20);
+        return true;
+#else
+        (void)args; (void)read_mode;
+        return false;
+#endif
+    }
+
+    bool close_and_wait() {
+        bool ok = true;
+        if (fp) {
+            if (std::fclose(fp) != 0) ok = false;
+            fp = nullptr;
+        }
+#if defined(__unix__) || defined(__APPLE__)
+        if (pid > 0) {
+            int st = 0;
+            if (::waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                ok = false;
+            }
+            pid = -1;
+        }
+#endif
+        return ok;
+    }
+
+    ~SafeSubprocessPipe() {
+        if (fp) close_and_wait();
+    }
+};
 
 } // namespace helixz

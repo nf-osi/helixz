@@ -10,6 +10,8 @@
 #include "bio_lossy.hpp"
 #include "stream_io.hpp"
 #include "fast_codec.hpp"
+#include "vcf_codec.hpp"
+#include "bam_codec.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -477,6 +479,10 @@ static inline bool decompress_block(
         return true;
     }
 
+    if (blk_type == 5) {
+        return VcfCodec::decompress_block(data, size, out, slice_lo, slice_hi, false);
+    }
+
     // Shared FASTQ reassembly helper supporting full-block and [slice_lo, slice_hi) read slicing!
     auto reassemble_fastq = [&](
         uint32_t num_reads, uint64_t total_bases,
@@ -938,6 +944,40 @@ static inline bool deinterleave_fastq_buffer(
         ++rec_idx;
     }
     return (rec_idx & 1u) == 0;
+}
+
+static inline std::vector<uint8_t> compress_vcf_block(
+    const uint8_t* data, size_t size, BlockStats& stats)
+{
+    stats = {};
+    stats.raw_bytes = size;
+    if (size > 0) stats.crc32_raw = crc32_buf(data, size);
+
+    std::vector<uint8_t> out;
+    uint64_t nvars = 0, nsamp = 0;
+    if (VcfCodec::compress_block(data, size, out, nvars, nsamp)) {
+        stats.num_reads = nvars;
+        stats.total_bases = nsamp;
+        return out;
+    }
+
+    // Lossless raw fallback (order-1 range coded)
+    out.clear();
+    out.push_back(1);
+    uint64_t raw_len = size;
+    write_pod(out, raw_len);
+    RangeEncoder rc(size / 2 + 1024);
+    std::vector<BitTreeModel<8>> o1(256);
+    uint8_t prev = 0;
+    for (size_t i = 0; i < size; ++i) {
+        o1[prev].encode(rc, data[i], 5);
+        prev = data[i];
+    }
+    rc.finish();
+    uint32_t clen = static_cast<uint32_t>(rc.out.size());
+    write_pod(out, clen);
+    out.insert(out.end(), rc.out.begin(), rc.out.end());
+    return out;
 }
 
 } // namespace helixz
