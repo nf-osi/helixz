@@ -274,3 +274,7 @@ Tested on **6 real ~1.0 GiB FASTQ datasets** (15.53M reads, 2.70 billion bp) plu
 | **Real *E. coli* BL21** (`bcftools`, 1 samp) | 1,864.1 KB | 185.6 KB | 200.1 KB | 196.9 KB | **84.9 KB** | **2.19x** | **2.36x** | 31.6 / 29.9 |
 | **Cohort 100s × 10k** (`GT:AD:DP:GQ:PL`) | 25,461.3 KB | 2,063.3 KB | 3,684.1 KB | 3,057.2 KB | **1,589.0 KB** | **1.30x** | **2.32x** | 36.3 / 26.6 |
 | **Cohort 100s × 10k** (Phased `GT` PBWT) | 4,452.3 KB | 419.3 KB | 332.3 KB | 520.5 KB | **72.2 KB** | **5.81x** | **4.60x** | 41.6 / 31.4 |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
