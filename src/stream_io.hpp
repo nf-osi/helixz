@@ -34,6 +34,7 @@ static constexpr uint32_t FFLAG_FMT_VCF         = 1u << 4;
 static constexpr uint32_t FFLAG_FMT_BAM         = 1u << 5;
 static constexpr uint32_t FFLAG_HAS_SHA256_RAW  = 1u << 6; // 32-byte FIPS 180-4 SHA-256 of uncompressed payload
 static constexpr uint32_t FFLAG_HAS_SHA256_COMP = 1u << 7; // 32-byte FIPS 180-4 SHA-256 of compressed blocks + footer metadata
+static constexpr uint32_t FFLAG_FMT_CRAM        = 1u << 8; // Original alignment input was CRAM (paired with FFLAG_FMT_BAM)
 
 enum class InputFormat : uint8_t {
     FASTQ = 0,
@@ -52,6 +53,43 @@ static inline bool ends_with_ci(const std::string& s, const std::string& suf) {
         if (a != b) return false;
     }
     return true;
+}
+
+static inline bool paths_refer_to_same_file(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a == "-" || b == "-") return false;
+    if (a == b) return true;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat sa{}, sb{};
+    if (::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0) {
+        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) return true;
+    }
+    if (::lstat(a.c_str(), &sa) == 0 && ::lstat(b.c_str(), &sb) == 0) {
+        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) return true;
+    }
+#endif
+    return false;
+}
+
+static inline bool output_path_exists_regular(const std::string& path) {
+    if (path.empty() || path == "-") return false;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st{};
+    if (::stat(path.c_str(), &st) == 0) {
+        if (S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode)) return false;
+        return true;
+    }
+    if (::lstat(path.c_str(), &st) == 0) {
+        return true;
+    }
+    return false;
+#else
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (fp) {
+        std::fclose(fp);
+        return true;
+    }
+    return false;
+#endif
 }
 
 static inline bool is_cram_magic(const uint8_t* p, size_t n) {

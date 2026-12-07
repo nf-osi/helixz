@@ -23,14 +23,19 @@ static constexpr size_t DEFAULT_BLOCK_SIZE = 64 * 1024 * 1024; // 64 MB per bloc
 static void print_usage(const char* prog) {
     std::cerr << "HelixZ - Ultra-Fast Lossless & Biologically-Lossless Genomic Compressor (FASTQ, BAM, CRAM, VCF)\n"
               << "Usage:\n"
-              << "  " << prog << " c [-0|-1|-2|-3] [-r ref.fa|.hxi] [-q mode] [-H] [-R] [--bio|--bio-max] [-t N] [-b MB] [-v] <in.fq[.gz]|.bam|.cram|.vcf[.gz]|-> <out.hxz|->\n"
-              << "  " << prog << " c --pe [options] <R1.fq[.gz]> <R2.fq[.gz]> <out.hxz|->\n"
-              << "  " << prog << " d [-r ref.fa|.hxi] [--reads START-END] [-t N] [-v] <in.hxz|-> <out.fq|.bam|.cram|.vcf[.gz]|->\n"
-              << "  " << prog << " d --pe [-r ref.fa|.hxi] [-t N] [-v] <in.hxz|-> <R1_out.fq> <R2_out.fq>\n"
+              << "  " << prog << " c [-0|-1|-2|-3] [-r ref.fa|.hxi] [-q mode] [-H] [-R] [--bio|--bio-max] [-f] [-t N] [-b MB] [-v] <in.fq[.gz]|.bam|.cram|.vcf[.gz]|-> [<out.hxz|->]\n"
+              << "  " << prog << " c --pe [options] <R1.fq[.gz]> <R2.fq[.gz]> [<out.pe.fq.hxz|->]\n"
+              << "  " << prog << " d [-r ref.fa|.hxi] [--reads START-END] [-f] [-t N] [-v] <in.hxz|-> [<out.fq[.gz]|.bam|.cram|.vcf[.gz]|->]\n"
+              << "  " << prog << " d --pe [-r ref.fa|.hxi] [-f] [-t N] [-v] <in.hxz|-> [<R1_out.fq[.gz]> <R2_out.fq[.gz]>]\n"
               << "  " << prog << " t [--quick] [-r ref.fa|.hxi] [-t N] <in.hxz|->          Verify integrity (SHA-256 + CRC32; --quick skips decode)\n"
               << "  " << prog << " info [-v] <in.hxz>                                      Inspect metadata & SHA-256 digests in O(1)\n"
-              << "  " << prog << " slice --reads START-END [-r ref] [-t N] <in.hxz> <out>  Extract 0-based record range [START,END)\n"
-              << "  " << prog << " index [--minimizer] <ref.fa[,ref2.fa,...]> <out.hxi>    Build reusable binary reference index\n"
+              << "  " << prog << " slice --reads START-END [-r ref] [-f] [-t N] <in.hxz> <out>  Extract 0-based record range [START,END)\n"
+              << "  " << prog << " index [--minimizer] [-f] <ref.fa[,ref2.fa,...]> [<out.hxi>]  Build reusable binary reference index\n"
+              << "\nOutput Naming & Safety:\n"
+              << "  When <out> is omitted on 'c', typed compound extensions are auto-generated\n"
+              << "  (.fastq.hxz/.fq.hxz, .pe.fastq.hxz, .bam.hxz, .cram.hxz, .vcf.hxz) so file\n"
+              << "  types are distinguishable without decompressing. Source files are always\n"
+              << "  preserved; existing outputs are never overwritten unless -f / --force is set.\n"
               << "\nLossless Options (100% SHA-256 byte-exact by default):\n"
               << "  -0            Ultra-fast mode (static 4-way rANS + 2-bit DNA; zstd-class speed)\n"
               << "  -1            Fast mode (higher speed, slightly lower compression)\n"
@@ -45,6 +50,7 @@ static void print_usage(const char* prog) {
               << "  --bio         Preset: -q bio -H (plus -R when -r is provided)\n"
               << "  --bio-max     Preset: -q bio-max -H (plus -R when -r is provided)\n"
               << "\nGeneral Options:\n"
+              << "  -f, --force   Overwrite existing output file(s) (never overwrites an input file in place)\n"
               << "  --reads S-E   Extract 0-based half-open record range [S, E) (use S- for open end)\n"
               << "  -t <N>        Number of threads (default: hardware concurrency)\n"
               << "  -b <MB>       Block size in MB (default: 64)\n"
@@ -408,6 +414,143 @@ static uint32_t peek_block_num_reads(const uint8_t* ptr, uint32_t bsz) {
     return 0;
 }
 
+static std::vector<std::string> split_comma_paths(const std::string& spec) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start < spec.size()) {
+        size_t comma = spec.find(',', start);
+        std::string item = (comma == std::string::npos) ? spec.substr(start) : spec.substr(start, comma - start);
+        if (!item.empty()) out.push_back(std::move(item));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+static bool validate_output_path(
+    const std::string& out_path,
+    const std::vector<std::string>& protected_inputs,
+    bool force_overwrite,
+    std::string& err_out)
+{
+    if (out_path.empty() || out_path == "-") return true;
+    for (const auto& in : protected_inputs) {
+        if (paths_refer_to_same_file(in, out_path)) {
+            err_out = "Error: refusing to overwrite input file '" + out_path + "' in place";
+            return false;
+        }
+    }
+    if (!force_overwrite && output_path_exists_regular(out_path)) {
+        err_out = "Error: output file '" + out_path + "' already exists (use -f / --force to overwrite)";
+        return false;
+    }
+    return true;
+}
+
+static std::string strip_gz_suffix(const std::string& path) {
+    if (ends_with_ci(path, ".gz")) return path.substr(0, path.size() - 3);
+    if (ends_with_ci(path, ".bgz")) return path.substr(0, path.size() - 4);
+    return path;
+}
+
+static std::string derive_compress_output_path(const std::string& in_path, InputFormat fmt) {
+    std::string base = strip_gz_suffix(in_path);
+    switch (fmt) {
+        case InputFormat::BAM:
+            return ends_with_ci(base, ".bam") ? (base + ".hxz") : (base + ".bam.hxz");
+        case InputFormat::CRAM:
+            return ends_with_ci(base, ".cram") ? (base + ".hxz") : (base + ".cram.hxz");
+        case InputFormat::VCF:
+            return ends_with_ci(base, ".vcf") ? (base + ".hxz") : (base + ".vcf.hxz");
+        case InputFormat::FASTQ:
+        default:
+            if (ends_with_ci(base, ".fastq") || ends_with_ci(base, ".fq")) return base + ".hxz";
+            return base + ".fastq.hxz";
+    }
+}
+
+static std::string derive_pe_compress_output_path(const std::string& r1_path) {
+    std::string base = strip_gz_suffix(r1_path);
+    std::string ext = ".fastq";
+    if (ends_with_ci(base, ".fastq")) {
+        ext = base.substr(base.size() - 6);
+        base.resize(base.size() - 6);
+    } else if (ends_with_ci(base, ".fq")) {
+        ext = base.substr(base.size() - 3);
+        base.resize(base.size() - 3);
+    }
+    size_t slash = base.find_last_of("/\\");
+    std::string dir = (slash == std::string::npos) ? "" : base.substr(0, slash + 1);
+    std::string name = (slash == std::string::npos) ? base : base.substr(slash + 1);
+    if (name.size() > 7 && ends_with_ci(name, "_R1_001")) {
+        name = name.substr(0, name.size() - 7) + "_001";
+    } else {
+        for (const char* suf : {"_R1", ".R1", "-R1", "_1", ".1", "-1"}) {
+            std::string s(suf);
+            if (name.size() > s.size() && ends_with_ci(name, s)) {
+                name.resize(name.size() - s.size());
+                break;
+            }
+        }
+    }
+    return dir + name + ".pe" + ext + ".hxz";
+}
+
+static std::string derive_decompress_output_path(
+    const std::string& in_path, bool is_vcf, bool is_bam, bool is_cram)
+{
+    bool had_hxz = ends_with_ci(in_path, ".hxz");
+    std::string stem = had_hxz ? in_path.substr(0, in_path.size() - 4) : in_path;
+    if (is_vcf) {
+        if (had_hxz && (ends_with_ci(stem, ".vcf") || ends_with_ci(stem, ".vcf.gz"))) return stem;
+        return stem + ".vcf";
+    }
+    if (is_cram) {
+        if (had_hxz && ends_with_ci(stem, ".cram")) return stem;
+        return stem + ".cram";
+    }
+    if (is_bam) {
+        if (had_hxz && (ends_with_ci(stem, ".bam") || ends_with_ci(stem, ".cram"))) return stem;
+        return stem + ".bam";
+    }
+    if (had_hxz && (ends_with_ci(stem, ".fastq") || ends_with_ci(stem, ".fq"))) return stem;
+    return stem + ".fastq";
+}
+
+static std::pair<std::string, std::string> derive_pe_decompress_output_paths(const std::string& in_path) {
+    std::string stem = ends_with_ci(in_path, ".hxz") ? in_path.substr(0, in_path.size() - 4) : in_path;
+    std::string ext = ".fastq";
+    if (ends_with_ci(stem, ".fastq")) {
+        ext = stem.substr(stem.size() - 6);
+        stem.resize(stem.size() - 6);
+    } else if (ends_with_ci(stem, ".fq")) {
+        ext = stem.substr(stem.size() - 3);
+        stem.resize(stem.size() - 3);
+    }
+    for (const char* suf : {".pe", "_pe", "-pe"}) {
+        std::string s(suf);
+        if (stem.size() > s.size() && ends_with_ci(stem, s)) {
+            stem.resize(stem.size() - s.size());
+            break;
+        }
+    }
+    return {stem + "_R1" + ext, stem + "_R2" + ext};
+}
+
+static std::string derive_index_output_path(const std::string& ref_spec) {
+    auto refs = split_comma_paths(ref_spec);
+    std::string first = refs.empty() ? ref_spec : refs[0];
+    std::string base = strip_gz_suffix(first);
+    for (const char* suf : {".fasta", ".fa", ".fna"}) {
+        std::string s(suf);
+        if (base.size() > s.size() && ends_with_ci(base, s)) {
+            base.resize(base.size() - s.size());
+            break;
+        }
+    }
+    return base + ".hxi";
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         print_usage(argv[0]);
@@ -419,6 +562,7 @@ int main(int argc, char** argv) {
     if (threads < 1) threads = 1;
     size_t block_size = DEFAULT_BLOCK_SIZE;
     bool verbose = false;
+    bool force_overwrite = false;
     int level = 2;
     std::string ref_arg;
     QualLossyMode qmode = QualLossyMode::LOSSLESS;
@@ -465,6 +609,8 @@ int main(int argc, char** argv) {
             force_minimizer = true;
         } else if (a == "--quick") {
             quick_verify = true;
+        } else if (a == "-f" || a == "--force") {
+            force_overwrite = true;
         } else if (a == "--reads" && i + 1 < argc) {
             if (!parse_reads_range(argv[++i], slice_start, slice_end)) {
                 std::cerr << "Error: invalid --reads range (expected START-END)\n";
@@ -491,11 +637,17 @@ int main(int argc, char** argv) {
     }
 
     // =========================================================================
-    // Subcommand: index <ref.fa[,ref2.fa,...]> <out.hxi>
+    // Subcommand: index <ref.fa[,ref2.fa,...]> [<out.hxi>]
     // =========================================================================
     if (mode == "index") {
-        if (pos_args.size() != 2) {
+        if (pos_args.size() != 1 && pos_args.size() != 2) {
             print_usage(argv[0]);
+            return 1;
+        }
+        std::string out_hxi = (pos_args.size() == 2) ? pos_args[1] : derive_index_output_path(pos_args[0]);
+        std::string path_err;
+        if (!validate_output_path(out_hxi, split_comma_paths(pos_args[0]), force_overwrite, path_err)) {
+            std::cerr << path_err << "\n";
             return 1;
         }
         auto t0 = std::chrono::steady_clock::now();
@@ -508,8 +660,8 @@ int main(int argc, char** argv) {
         RefPanGraphCodec::BaseRefIndex idx;
         idx.force_minimizer = force_minimizer;
         idx.build(ref_graph);
-        if (!idx.save_hxi(pos_args[1], ref_hash)) {
-            std::cerr << "Error: failed writing index file: " << pos_args[1] << "\n";
+        if (!idx.save_hxi(out_hxi, ref_hash)) {
+            std::cerr << "Error: failed writing index file: " << out_hxi << "\n";
             return 1;
         }
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -517,7 +669,7 @@ int main(int argc, char** argv) {
             "Indexed %llu bp (%s) -> %s in %.2fs (hash=%016llx)\n",
             (unsigned long long)ref_graph.size(),
             idx.is_minimizer ? "minimizer w=10,k=19" : "dense k=13",
-            pos_args[1].c_str(), secs, (unsigned long long)ref_hash);
+            out_hxi.c_str(), secs, (unsigned long long)ref_hash);
         return 0;
     }
 
@@ -564,8 +716,13 @@ int main(int argc, char** argv) {
             tot_bases += e.total_bases;
         }
         bool is_vcf = (footer.flags & FFLAG_FMT_VCF) != 0;
+        bool is_cram = (footer.flags & FFLAG_FMT_CRAM) != 0;
         bool is_bam = (footer.flags & FFLAG_FMT_BAM) != 0;
-        const char* fmt_name = is_vcf ? "VCF" : (is_bam ? "BAM/CRAM" : "FASTQ");
+        bool is_pe = (footer.flags & FFLAG_PE_INTERLEAVED) != 0;
+        const char* fmt_name = is_vcf ? "VCF"
+                             : (is_cram ? "CRAM"
+                             : (is_bam ? "BAM"
+                             : (is_pe ? "FASTQ (paired-end)" : "FASTQ")));
         double ratio = tot_raw > 0 ? (100.0 * static_cast<double>(file_sz) / static_cast<double>(tot_raw)) : 0.0;
         std::printf("Archive:      %s (HXZ1 + HXZF seekable index)\n", in_path.c_str());
         std::printf("Format:       %s\n", fmt_name);
@@ -585,7 +742,7 @@ int main(int argc, char** argv) {
             std::printf("Bases:        %llu\n", (unsigned long long)tot_bases);
         }
         std::printf("Flags:       ");
-        const uint32_t non_lossless_mask = ~(FFLAG_FMT_VCF | FFLAG_FMT_BAM | FFLAG_HAS_SHA256_RAW | FFLAG_HAS_SHA256_COMP);
+        const uint32_t non_lossless_mask = ~(FFLAG_FMT_VCF | FFLAG_FMT_BAM | FFLAG_FMT_CRAM | FFLAG_HAS_SHA256_RAW | FFLAG_HAS_SHA256_COMP);
         if ((footer.flags & non_lossless_mask) == 0) std::printf(" lossless");
         if (footer.flags & FFLAG_FAST0) std::printf(" fast-0");
         if (footer.flags & FFLAG_PE_INTERLEAVED) std::printf(" paired-end");
@@ -677,13 +834,34 @@ int main(int argc, char** argv) {
     // Subcommand: c (Compress FASTQ / BAM / CRAM / VCF)
     // =========================================================================
     if (mode == "c") {
-        if ((pe_mode && pos_args.size() != 3) || (!pe_mode && pos_args.size() != 2)) {
+        bool valid_arity = pe_mode
+            ? (pos_args.size() == 2 || pos_args.size() == 3)
+            : (pos_args.size() == 1 || pos_args.size() == 2);
+        if (!valid_arity) {
             print_usage(argv[0]);
             return 1;
         }
         const std::string& in_path = pos_args[0];
         const std::string& in_path2 = pe_mode ? pos_args[1] : pos_args[0];
-        const std::string& out_path = pe_mode ? pos_args[2] : pos_args[1];
+        bool auto_out = pe_mode ? (pos_args.size() == 2) : (pos_args.size() == 1);
+        std::string out_path = auto_out ? "" : (pe_mode ? pos_args[2] : pos_args[1]);
+
+        if (auto_out && (in_path == "-" || (pe_mode && in_path2 == "-"))) {
+            std::cerr << "Error: explicit output path (or '-') is required when reading from stdin\n";
+            return 1;
+        }
+
+        std::vector<std::string> protected_inputs = split_comma_paths(ref_arg);
+        protected_inputs.push_back(in_path);
+        if (pe_mode) protected_inputs.push_back(in_path2);
+
+        if (!auto_out) {
+            std::string path_err;
+            if (!validate_output_path(out_path, protected_inputs, force_overwrite, path_err)) {
+                std::cerr << path_err << "\n";
+                return 1;
+            }
+        }
 
         // 1. Open input & detect format (FASTQ / VCF / BAM / CRAM)
         InputFormat fmt = InputFormat::FASTQ;
@@ -694,6 +872,14 @@ int main(int argc, char** argv) {
 
         if (!pe_mode && in_path != "-" && is_cram_file(in_path)) {
             fmt = InputFormat::CRAM;
+            if (auto_out) {
+                out_path = derive_compress_output_path(in_path, fmt);
+                std::string path_err;
+                if (!validate_output_path(out_path, protected_inputs, force_overwrite, path_err)) {
+                    std::cerr << path_err << "\n";
+                    return 1;
+                }
+            }
             std::vector<std::string> args = {"samtools", "view", "--no-PG", "-u", "-@", std::to_string(std::max(1, threads))};
             if (!ref_arg.empty()) { args.push_back("-T"); args.push_back(ref_arg); }
             args.push_back(in_path);
@@ -729,11 +915,24 @@ int main(int argc, char** argv) {
                     else if (is_vcf_magic(pk, pk_n)) fmt = InputFormat::VCF;
                 }
             }
+            if (auto_out) {
+                out_path = pe_mode
+                    ? derive_pe_compress_output_path(in_path)
+                    : derive_compress_output_path(in_path, fmt);
+                std::string path_err;
+                if (!validate_output_path(out_path, protected_inputs, force_overwrite, path_err)) {
+                    std::cerr << path_err << "\n";
+                    return 1;
+                }
+            }
         }
 
         // Load appropriate reference representation for detected format
         if (fmt == InputFormat::BAM || fmt == InputFormat::CRAM) {
-            if (!ensure_bam_ref()) return 1;
+            if (!ensure_bam_ref()) {
+                if (fmt == InputFormat::CRAM) cram_in.close_and_wait();
+                return 1;
+            }
         } else if (fmt == InputFormat::FASTQ) {
             if (!ensure_fastq_ref(true)) return 1;
         }
@@ -742,6 +941,7 @@ int main(int argc, char** argv) {
         std::FILE* fout = out_is_stdout ? stdout : std::fopen(out_path.c_str(), "wb");
         if (!fout) {
             std::cerr << "Error: cannot open output file " << out_path << "\n";
+            if (fmt == InputFormat::CRAM) cram_in.close_and_wait();
             return 1;
         }
         if (!out_is_stdout) std::setvbuf(fout, nullptr, _IOFBF, 1 << 20);
@@ -755,7 +955,8 @@ int main(int argc, char** argv) {
         ArchiveFooter footer;
         footer.flags = 0;
         if (fmt == InputFormat::VCF) footer.flags |= FFLAG_FMT_VCF;
-        if (fmt == InputFormat::BAM || fmt == InputFormat::CRAM) footer.flags |= FFLAG_FMT_BAM;
+        if (fmt == InputFormat::BAM) footer.flags |= FFLAG_FMT_BAM;
+        if (fmt == InputFormat::CRAM) footer.flags |= (FFLAG_FMT_BAM | FFLAG_FMT_CRAM);
         if (pe_mode) footer.flags |= FFLAG_PE_INTERLEAVED;
         if ((fmt == InputFormat::FASTQ && ref_ptr && !ref_ptr->empty()) ||
             ((fmt == InputFormat::BAM || fmt == InputFormat::CRAM) && ref_contigs.loaded)) {
@@ -1259,29 +1460,81 @@ int main(int argc, char** argv) {
         }
         if (test_only) {
             if (pos_args.size() != 1) { print_usage(argv[0]); return 1; }
+        } else if (mode == "slice") {
+            if ((pe_mode && pos_args.size() != 3) || (!pe_mode && pos_args.size() != 2)) {
+                print_usage(argv[0]);
+                return 1;
+            }
         } else if (pe_mode) {
-            if (pos_args.size() != 3) { print_usage(argv[0]); return 1; }
+            if (pos_args.size() != 1 && pos_args.size() != 3) { print_usage(argv[0]); return 1; }
         } else {
-            if (pos_args.size() != 2) { print_usage(argv[0]); return 1; }
+            if (pos_args.size() != 1 && pos_args.size() != 2) { print_usage(argv[0]); return 1; }
         }
 
         const std::string& in_path = pos_args[0];
-        std::string out_path1 = (!test_only) ? pos_args[1] : "";
-        std::string out_path2 = (!test_only && pe_mode) ? pos_args[2] : "";
-        bool out_is_stdout = (!test_only && !pe_mode && out_path1 == "-");
+        bool auto_out = (!test_only && pos_args.size() == 1);
+        std::string out_path1 = (!test_only && !auto_out) ? pos_args[1] : "";
+        std::string out_path2 = (!test_only && !auto_out && pe_mode) ? pos_args[2] : "";
+        if (auto_out && in_path == "-") {
+            std::cerr << "Error: explicit output path (or '-') is required when reading from stdin\n";
+            return 1;
+        }
 
-        // Output sink (supports plain file, stdout, --pe dual files, BGZF .bam/.vcf.gz, and CRAM pipe!)
+        std::vector<std::string> protected_inputs = split_comma_paths(ref_arg);
+        protected_inputs.push_back(in_path);
+
+        auto validate_dec_outputs = [&]() -> bool {
+            if (test_only) return true;
+            std::string path_err;
+            if (!validate_output_path(out_path1, protected_inputs, force_overwrite, path_err)) {
+                std::cerr << path_err << "\n";
+                return false;
+            }
+            if (pe_mode) {
+                if (paths_refer_to_same_file(out_path1, out_path2)) {
+                    std::cerr << "Error: --pe output files R1 and R2 cannot refer to the same file '" << out_path1 << "'\n";
+                    return false;
+                }
+                if (!validate_output_path(out_path2, protected_inputs, force_overwrite, path_err)) {
+                    std::cerr << path_err << "\n";
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (!test_only && !auto_out && !validate_dec_outputs()) {
+            return 1;
+        }
+
+        bool out_is_stdout = (!test_only && !pe_mode && !auto_out && out_path1 == "-");
+
+        // Output sink (supports plain file, stdout, --pe dual files, BGZF .bam/.vcf.gz/.fq.gz, and CRAM pipe!)
         std::FILE* fout1 = nullptr;
         std::FILE* fout2 = nullptr;
         BgzfWriter bgzf_out;
+        BgzfWriter bgzf_out2;
         bool use_bgzf_out = false;
+        bool use_bgzf_out2 = false;
         SafeSubprocessPipe cram_out;
         bool use_cram_out = false;
         bool out_opened = false;
 
-        auto open_output_for_format = [&](bool is_bam_arch, bool is_vcf_arch) -> bool {
+        auto open_output_for_format = [&](bool is_bam_arch, bool is_cram_arch, bool is_vcf_arch) -> bool {
             if (test_only || out_opened) return true;
             out_opened = true;
+            if (auto_out) {
+                if (pe_mode) {
+                    auto [p1, p2] = derive_pe_decompress_output_paths(in_path);
+                    out_path1 = std::move(p1);
+                    out_path2 = std::move(p2);
+                } else {
+                    out_path1 = derive_decompress_output_path(in_path, is_vcf_arch, is_bam_arch, is_cram_arch);
+                }
+                if (!validate_dec_outputs()) return false;
+            }
+            out_is_stdout = (!pe_mode && out_path1 == "-");
+
             if (is_bam_arch && !pe_mode && !out_is_stdout && ends_with_ci(out_path1, ".cram")) {
                 std::vector<std::string> args = {"samtools", "view", "--no-PG", "-C", "-@", std::to_string(std::max(1, threads))};
                 if (!ref_arg.empty()) { args.push_back("-T"); args.push_back(ref_arg); }
@@ -1306,7 +1559,7 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (!out_is_stdout) std::setvbuf(fout1, nullptr, _IOFBF, 1 << 20);
-            if (is_bam_arch || (is_vcf_arch && !out_is_stdout && ends_with_ci(out_path1, ".gz"))) {
+            if (is_bam_arch || (!out_is_stdout && ends_with_ci(out_path1, ".gz"))) {
                 if (!bgzf_out.init(fout1, !out_is_stdout, 4)) {
                     std::cerr << "Error: failed initializing BGZF writer\n";
                     return false;
@@ -1321,6 +1574,14 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 std::setvbuf(fout2, nullptr, _IOFBF, 1 << 20);
+                if (ends_with_ci(out_path2, ".gz")) {
+                    if (!bgzf_out2.init(fout2, true, 4)) {
+                        std::cerr << "Error: failed initializing BGZF writer for R2 output\n";
+                        return false;
+                    }
+                    use_bgzf_out2 = true;
+                    fout2 = nullptr; // owned/flushed by bgzf_out2
+                }
             }
             return true;
         };
@@ -1330,6 +1591,10 @@ int main(int argc, char** argv) {
             if (use_bgzf_out) {
                 if (!bgzf_out.finish()) ok = false;
                 use_bgzf_out = false;
+            }
+            if (use_bgzf_out2) {
+                if (!bgzf_out2.finish()) ok = false;
+                use_bgzf_out2 = false;
             }
             if (use_cram_out) {
                 if (!cram_out.close_and_wait()) ok = false;
@@ -1350,15 +1615,22 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> pe_buf1, pe_buf2;
         auto write_raw_bytes = [&](const uint8_t* ptr, size_t len) -> bool {
             if (test_only || len == 0) return true;
+            if (pe_mode) {
+                if (!deinterleave_fastq_buffer(ptr, len, pe_buf1, pe_buf2)) {
+                    std::cerr << "Error: archive does not contain an even number of paired FASTQ records for --pe\n";
+                    return false;
+                }
+                bool ok1 = use_bgzf_out
+                    ? bgzf_out.write(pe_buf1.data(), pe_buf1.size())
+                    : write_all_fp(fout1, pe_buf1.data(), pe_buf1.size());
+                bool ok2 = use_bgzf_out2
+                    ? bgzf_out2.write(pe_buf2.data(), pe_buf2.size())
+                    : write_all_fp(fout2, pe_buf2.data(), pe_buf2.size());
+                return ok1 && ok2;
+            }
             if (use_bgzf_out) return bgzf_out.write(ptr, len);
             if (use_cram_out) return write_all_fp(cram_out.fp, ptr, len);
-            if (!pe_mode) return write_all_fp(fout1, ptr, len);
-            if (!deinterleave_fastq_buffer(ptr, len, pe_buf1, pe_buf2)) {
-                std::cerr << "Error: archive does not contain an even number of paired FASTQ records for --pe\n";
-                return false;
-            }
-            return write_all_fp(fout1, pe_buf1.data(), pe_buf1.size())
-                && write_all_fp(fout2, pe_buf2.data(), pe_buf2.size());
+            return write_all_fp(fout1, ptr, len);
         };
 
         MMapFile mm;
@@ -1445,7 +1717,8 @@ int main(int argc, char** argv) {
 
             uint8_t blk0_type = (blk0_sz > 0 && blk0_off < mm.size) ? mm.data[blk0_off] : 0;
             bool is_vcf_arch = (blk0_type == 5) || ((footer.flags & FFLAG_FMT_VCF) != 0);
-            bool is_bam_arch = (blk0_type == 6) || ((footer.flags & FFLAG_FMT_BAM) != 0);
+            bool is_cram_arch = (footer.flags & FFLAG_FMT_CRAM) != 0;
+            bool is_bam_arch = (blk0_type == 6) || ((footer.flags & FFLAG_FMT_BAM) != 0) || is_cram_arch;
 
             // Archival-grade cryptographic verification of compressed blocks + footer metadata
             if (!slice_active && footer.valid && footer.has_sha256_comp()) {
@@ -1477,7 +1750,7 @@ int main(int argc, char** argv) {
                 if (!ensure_fastq_ref(false)) return 1;
             }
 
-            if (!open_output_for_format(is_bam_arch, is_vcf_arch)) {
+            if (!open_output_for_format(is_bam_arch, is_cram_arch, is_vcf_arch)) {
                 close_outputs();
                 return 1;
             }
@@ -1732,7 +2005,7 @@ int main(int argc, char** argv) {
                         } else if (!is_vcf_arch) {
                             if (!ensure_fastq_ref(false)) { if (!in_is_stdin) std::fclose(fin); return 1; }
                         }
-                        if (!open_output_for_format(is_bam_arch, is_vcf_arch)) {
+                        if (!open_output_for_format(is_bam_arch, false, is_vcf_arch)) {
                             if (!in_is_stdin) std::fclose(fin);
                             close_outputs();
                             return 1;

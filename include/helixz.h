@@ -29,6 +29,7 @@ typedef enum {
 #define HELIXZ_FLAG_FMT_BAM         (1u << 5)
 #define HELIXZ_FLAG_HAS_SHA256_RAW  (1u << 6)
 #define HELIXZ_FLAG_HAS_SHA256_COMP (1u << 7)
+#define HELIXZ_FLAG_FMT_CRAM        (1u << 8)
 
 typedef struct {
     uint64_t raw_bytes;

@@ -136,6 +136,8 @@ def test_bam_and_cram(tmp: str):
     rest_cram = os.path.join(tmp, "restored.cram")
     rest_bam_from_cram = os.path.join(tmp, "restored_from_cram.bam")
     run([BIN, "c", "-2", "-r", REF_K12, first_cram, hxz_from_cram])
+    cram_info_r, _ = run([BIN, "info", hxz_from_cram])
+    assert b"Format:       CRAM" in cram_info_r.stdout, f"Expected CRAM format in info, got: {cram_info_r.stdout}"
     run([BIN, "d", "-r", REF_K12, hxz_from_cram, rest_cram])
     run([BIN, "d", "-r", REF_K12, hxz_from_cram, rest_bam_from_cram])
     sam_orig, _ = run(["samtools", "view", "--no-PG", "-h", "-T", REF_K12, first_cram])
@@ -150,7 +152,7 @@ def test_bam_and_cram(tmp: str):
     run([BIN, "c", "-2", "-b", "2", "-r", REF_K12, first_bam, hxz_mb])
     bam_raw_sha = sha256_gzip_content(first_bam)
     info_r, _ = run([BIN, "info", "-v", hxz_mb])
-    assert b"Format:       BAM/CRAM" in info_r.stdout and b"Alignments:" in info_r.stdout
+    assert b"Format:       BAM" in info_r.stdout and b"Alignments:" in info_r.stdout
     assert f"Raw SHA-256:  {bam_raw_sha}".encode() in info_r.stdout, "BAM info Raw SHA-256 mismatch!"
     run([BIN, "t", "--quick", hxz_mb])  # Note: --quick verifies archive SHA-256 without even needing -r ref.fa!
     run([BIN, "t", "-r", REF_K12, hxz_mb])

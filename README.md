@@ -52,34 +52,43 @@ docker build -t helixz .
 ```
 
 ```bash
-# FASTQ compression modes (100% SHA-256 byte-exact + per-block CRC32)
-./helixz c -0 input.fastq output.hxz            # Ultra-fast 4-way rANS (231 MB/s C, 27% smaller than zstd -3)
-./helixz c -1 input.fastq output.hxz            # Fast mode
-./helixz c -2 input.fastq output.hxz            # Balanced high-compression mode (default)
-./helixz c -3 input.fastq output.hxz            # Ultra mode (13-model PAQ/CMIX quality mixer)
+# Auto-named typed compound extensions (omit <out>; source files always preserved; -f/--force to overwrite)
+./helixz c reads.fastq.gz                        # -> reads.fastq.hxz
+./helixz c --pe R1.fastq.gz R2.fastq.gz          # -> R1-stem.pe.fastq.hxz
+./helixz c -r ref.fa aligned.bam                 # -> aligned.bam.hxz
+./helixz c -r ref.fa aligned.cram                # -> aligned.cram.hxz
+./helixz c variants.vcf.gz                       # -> variants.vcf.hxz
+./helixz d aligned.bam.hxz                       # -> aligned.bam (format inferred from name/footer)
+
+# FASTQ compression modes (100% SHA-256 byte-exact + per-block CRC32; explicit <out> also accepted)
+./helixz c -0 input.fastq output.fastq.hxz       # Ultra-fast 4-way rANS (231 MB/s C, 27% smaller than zstd -3)
+./helixz c -1 input.fastq output.fastq.hxz       # Fast mode
+./helixz c -2 input.fastq output.fastq.hxz       # Balanced high-compression mode (default)
+./helixz c -3 input.fastq output.fastq.hxz       # Ultra mode (13-model PAQ/CMIX quality mixer)
+./helixz d output.fastq.hxz restored.fastq.gz    # Writes valid BGZF/gzip when output ends in .gz
 
 # BAM & CRAM compression (auto-detected; 100% raw-BAM SHA-256 exact; beats CRAM 3.1!)
-./helixz c -2 -r ref.fa aligned.bam aligned.hxz       # Reference-assisted CIGAR-guided BAM compression
-./helixz c -2 aligned.bam aligned_noref.hxz           # Reference-free BAM compression
-./helixz c -2 -r ref.fa aligned.cram aligned.hxz      # Direct CRAM -> .hxz transcoding
-./helixz d -r ref.fa aligned.hxz restored.bam         # Restores native BGZF .bam
-./helixz d -r ref.fa aligned.hxz restored.cram        # Restores .cram directly
-./helixz slice --reads 5000-12000 -r ref.fa aligned.hxz sub.bam  # O(1) BAM slice (header preserved!)
+./helixz c -2 -r ref.fa aligned.bam aligned.bam.hxz   # Reference-assisted CIGAR-guided BAM compression
+./helixz c -2 aligned.bam aligned_noref.bam.hxz       # Reference-free BAM compression
+./helixz c -2 -r ref.fa aligned.cram aligned.cram.hxz # Direct CRAM -> .cram.hxz transcoding (info reports Format: CRAM)
+./helixz d -r ref.fa aligned.bam.hxz restored.bam     # Restores native BGZF .bam
+./helixz d -r ref.fa aligned.cram.hxz restored.cram   # Restores .cram directly
+./helixz slice --reads 5000-12000 -r ref.fa aligned.bam.hxz sub.bam  # O(1) BAM slice (header preserved!)
 
 # VCF & .vcf.gz compression (auto-detected; Durbin PBWT for cohorts; 100% SHA-256 byte-exact!)
-./helixz c variants.vcf variants.hxz                  # Plain .vcf -> .hxz
-./helixz c variants.vcf.gz variants.hxz               # Direct BGZF .vcf.gz -> .hxz
-./helixz d variants.hxz restored.vcf                  # Restore plain .vcf
-./helixz d variants.hxz restored.vcf.gz               # Restore native bcftools-compatible BGZF .vcf.gz
-./helixz slice --reads 3500-6500 variants.hxz sub.vcf # O(1) VCF slice (complete '#' header preserved!)
+./helixz c variants.vcf variants.vcf.hxz              # Plain .vcf -> .vcf.hxz
+./helixz c variants.vcf.gz variants.vcf.hxz           # Direct BGZF .vcf.gz -> .vcf.hxz
+./helixz d variants.vcf.hxz restored.vcf              # Restore plain .vcf
+./helixz d variants.vcf.hxz restored.vcf.gz           # Restore native bcftools-compatible BGZF .vcf.gz
+./helixz slice --reads 3500-6500 variants.vcf.hxz sub.vcf # O(1) VCF slice (complete '#' header preserved!)
 
 # Direct .fastq.gz transcoding & Unix stdin/stdout piping ('-')
-./helixz c -2 reads.fastq.gz reads.hxz
+./helixz c -2 reads.fastq.gz reads.fastq.hxz
 zcat reads.fastq.gz | ./helixz c -0 - - | ./helixz d - - > restored.fastq
 
-# Native Dual-File Paired-End FASTQ Mode (--pe, accepts plain or .fq.gz!)
-./helixz c --pe -2 R1.fastq.gz R2.fastq.gz pair.hxz
-./helixz d --pe pair.hxz R1_out.fastq R2_out.fastq
+# Native Dual-File Paired-End FASTQ Mode (--pe, accepts plain or .fq.gz, outputs plain or .fq.gz!)
+./helixz c --pe -2 R1.fastq.gz R2.fastq.gz pair.pe.fastq.hxz
+./helixz d --pe pair.pe.fastq.hxz R1_out.fastq.gz R2_out.fastq.gz
 
 # Archive metadata & SHA-256 (O(1)), archival verification (SHA-256 + CRC32), & O(1) record-range slicing
 ./helixz info -v output.hxz                     # O(1) metadata + Raw SHA-256 & Arch SHA-256
@@ -116,6 +125,7 @@ helixz_free(dec);
 ## Verification & Test Suites
 
 ```bash
+python3 bench/test_cli_safety_and_extensions.py  # Typed extensions, FASTQ .gz output, BAM/CRAM info, same-file & -f guards
 python3 bench/test_edge_cases.py       # 13 FASTQ edge-case lossless roundtrips (0-byte, CRLF, 500KB read, raw fallback)
 python3 bench/test_seq_platforms.py    # 19 sequencing platforms & FASTQ formats (NovaSeq X, Dorado v5, RNA, SOLiD, wrapped...)
 python3 bench/test_features.py         # -0 vs zstd/gzip, piping, .fq.gz, CRC32/info/slice, --pe, 68MB minimizer .hxi, -R

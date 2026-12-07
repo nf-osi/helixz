@@ -298,23 +298,23 @@ def main() -> None:
             assert sha256(dq) == oh, f"-2 SHA-256 mismatch on {name}"
             hsz = os.path.getsize(hz)
 
-            subprocess.run([HELIXZ, "c", "-1", p, hz], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run([HELIXZ, "d", hz, dq], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([HELIXZ, "c", "-1", "-f", p, hz], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([HELIXZ, "d", "-f", hz, dq], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             assert sha256(dq) == oh, f"-1 SHA-256 mismatch on {name}"
 
             ref_str = "   -   "
             if do_ref:
-                subprocess.run([HELIXZ, "c", "-2", "-r", ref_fa, p, hz], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run([HELIXZ, "c", "-2", "-f", "-r", ref_fa, p, hz], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 rsz = os.path.getsize(hz)
-                subprocess.run([HELIXZ, "d", "-r", ref_fa, hz, dq], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run([HELIXZ, "d", "-f", "-r", ref_fa, hz, dq], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 assert sha256(dq) == oh, f"-r SHA-256 mismatch on {name}"
                 ref_str = f"{rsz/sz*100:6.2f}%"
 
             if do_bio:
                 orig_dna = sorted(extract_dna_lines(p))
                 for flag in ("--bio", "--bio-max"):
-                    subprocess.run([HELIXZ, "c", "-2", "-r", ref_fa, flag, p, hz], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run([HELIXZ, "d", "-r", ref_fa, hz, dq], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run([HELIXZ, "c", "-2", "-f", "-r", ref_fa, flag, p, hz], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run([HELIXZ, "d", "-f", "-r", ref_fa, hz, dq], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     assert sorted(extract_dna_lines(dq)) == orig_dna, f"{flag} DNA mismatch on {name}"
 
             with open(gz, "wb") as gf:
