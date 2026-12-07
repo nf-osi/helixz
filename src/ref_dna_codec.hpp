@@ -209,14 +209,36 @@ struct RefPanGraphCodec {
     }
 
     // Immutable base reference index built ONCE lazily (thread-safe) and shared read-only across all blocks/threads!
-    // Stores single-hit buckets inline in head[h] (bit 31 == 0) to eliminate pos/next indirections for >75% of k-mers,
-    // with compact 8-byte {val, next} overflow nodes for colliding buckets (preserving exact newest-first order).
+    // Dual-regime architecture:
+    //   - Genomes <= 64 MB: dense 13-mer inline-hit index (fastest + highest sensitivity for microbial/organelle refs)
+    //   - Genomes >  64 MB: canonical (w=10, k=19) minimizer flat CSR index with 24-bit hash fingerprints
+    //                       (fits GRCh38 3.1 GB human genome cleanly in ~5-6 GB RAM)
+    // Both regimes support instant save/load via binary .hxi (HXI1) files.
     struct BaseRefIndex {
+        static constexpr size_t MINIMIZER_THRESHOLD = 64ULL * 1024 * 1024;
+        static constexpr int MK = 19;
+        static constexpr int MW = 10;
+        static constexpr uint64_t MKMASK = (1ULL << (2 * MK)) - 1ULL;
+        static constexpr uint32_t MAX_MIN_BUCKET = 256u;
+        static constexpr char HXI_MAGIC[4] = {'H', 'X', 'I', '1'};
+
         struct Node { uint32_t val; uint32_t next; };
         const std::string* bound_ref = nullptr;
         std::vector<uint8_t> seq;
+
+        // Regime 0: Dense 13-mer inline-hit index (<= 64 MB)
         std::vector<uint32_t> head;
         std::vector<Node> nodes;
+
+        // Regime 1: Canonical (w=10, k=19) minimizer CSR index (> 64 MB)
+        bool is_minimizer = false;
+        bool force_minimizer = false;
+        bool prebuilt = false;
+        uint8_t min_hbits = 22;
+        uint32_t min_hmask = (1u << 22) - 1u;
+        std::vector<uint32_t> min_offsets;
+        std::vector<uint64_t> min_pos; // [63:40]=24-bit hash fp, [39:1]=ref_pos, [0]=is_rc
+
         mutable std::once_flag build_once;
 
         static inline uint32_t hash_k(uint32_t k) {
@@ -232,13 +254,119 @@ struct RefPanGraphCodec {
                    (static_cast<uint32_t>(RC4_LUT[(k >> 16) & 0xFFu]) << 2) |
                    (3u ^ ((k >> 24) & 3u));
         }
+        static inline uint64_t hash_k19(uint64_t k) {
+            uint64_t x = k;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            x = x ^ (x >> 31);
+            return x;
+        }
+
+        template <typename EmitFn>
+        static void scan_minimizers_2b(const uint8_t* sq, size_t n, EmitFn&& emit) {
+            if (n < static_cast<size_t>(MK)) return;
+            struct WItem { uint64_t h; uint64_t pos; uint8_t rc; };
+            WItem dq[16]; // power-of-2 ring buffer (MW=10 < 16)
+            uint32_t dhead = 0, dtail = 0;
+            uint64_t fk = 0, rk = 0;
+            size_t valid = 0;
+            uint64_t last_pos = UINT64_MAX;
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t b = sq[i] & 3u;
+                fk = ((fk << 2) | b) & MKMASK;
+                rk = (rk >> 2) | ((b ^ 3ULL) << (2 * (MK - 1)));
+                if (++valid >= static_cast<size_t>(MK)) {
+                    uint64_t pos = static_cast<uint64_t>(i - (MK - 1));
+                    bool is_rc = (rk < fk);
+                    uint64_t h = hash_k19(is_rc ? rk : fk);
+                    while (dtail != dhead && dq[(dtail - 1u) & 15u].h > h) --dtail;
+                    dq[dtail & 15u] = {h, pos, static_cast<uint8_t>(is_rc ? 1u : 0u)};
+                    ++dtail;
+                    while (dtail != dhead && dq[dhead & 15u].pos + MW <= pos) ++dhead;
+                    if (valid >= static_cast<size_t>(MK + MW - 1)) {
+                        const WItem& best = dq[dhead & 15u];
+                        if (best.pos != last_pos) {
+                            last_pos = best.pos;
+                            emit(best.h, best.pos, best.rc != 0);
+                        }
+                    }
+                }
+            }
+            // Also emit last window minimizer if sequence shorter than MK+MW-1
+            if (valid >= static_cast<size_t>(MK) && valid < static_cast<size_t>(MK + MW - 1) && dtail != dhead) {
+                const WItem& best = dq[dhead & 15u];
+                emit(best.h, best.pos, best.rc != 0);
+            }
+        }
+
+        template <typename Fn>
+        inline void for_each_min_hit(uint64_t h64, int max_hits, Fn&& fn) const {
+            uint32_t h = static_cast<uint32_t>(h64) & min_hmask;
+            uint64_t fp = h64 & 0xFFFFFF0000000000ULL;
+            uint32_t lo = min_offsets[h];
+            uint32_t hi = min_offsets[h + 1];
+            const uint64_t* mp = min_pos.data();
+            int chk = 0;
+            for (uint32_t i = lo; i < hi && chk < max_hits; ++i) {
+                uint64_t e = mp[i];
+                if ((e & 0xFFFFFF0000000000ULL) == fp) {
+                    uint64_t rpos = (e & 0x000000FFFFFFFFFFULL) >> 1;
+                    bool r_rc = (e & 1ULL) != 0;
+                    fn(rpos, r_rc);
+                    ++chk;
+                }
+            }
+        }
 
         void bind(const std::string& s) { bound_ref = &s; }
 
         void ensure_built() const {
-            if (!bound_ref) return;
+            if (prebuilt || !bound_ref) return;
             std::call_once(build_once, [&]() {
                 const_cast<BaseRefIndex*>(this)->build(*bound_ref);
+            });
+        }
+
+        void build_minimizer_from_seq() {
+            is_minimizer = true;
+            head.clear(); head.shrink_to_fit();
+            nodes.clear(); nodes.shrink_to_fit();
+
+            // Select hash bits to keep average bucket occupancy small while bounding table RAM <= 64 MB
+            if (seq.size() >= (1ULL << 30))      min_hbits = 24;
+            else if (seq.size() >= (256ULL << 20)) min_hbits = 23;
+            else if (seq.size() >= (64ULL << 20))  min_hbits = 22;
+            else                                   min_hbits = 20;
+            min_hmask = (1u << min_hbits) - 1u;
+
+            const size_t nbuckets = size_t(1) << min_hbits;
+            std::vector<uint32_t> counts(nbuckets, 0);
+            scan_minimizers_2b(seq.data(), seq.size(), [&](uint64_t h64, uint64_t, bool) {
+                uint32_t h = static_cast<uint32_t>(h64) & min_hmask;
+                if (counts[h] < MAX_MIN_BUCKET) ++counts[h];
+            });
+
+            min_offsets.resize(nbuckets + 1);
+            uint64_t total = 0;
+            for (size_t i = 0; i < nbuckets; ++i) {
+                min_offsets[i] = static_cast<uint32_t>(total);
+                total += counts[i];
+            }
+            min_offsets[nbuckets] = static_cast<uint32_t>(total);
+            min_pos.resize(static_cast<size_t>(total));
+
+            // Pass 2: scatter into flat CSR array (zero temporary vector memory!)
+            std::vector<uint32_t> cur(min_offsets.begin(), min_offsets.begin() + nbuckets);
+            scan_minimizers_2b(seq.data(), seq.size(), [&](uint64_t h64, uint64_t pos, bool is_rc) {
+                uint32_t h = static_cast<uint32_t>(h64) & min_hmask;
+                uint32_t idx = cur[h];
+                if (idx < min_offsets[h + 1]) {
+                    uint64_t packed = (h64 & 0xFFFFFF0000000000ULL)
+                                    | ((pos & 0x0000007FFFFFFFFFULL) << 1)
+                                    | (is_rc ? 1ULL : 0ULL);
+                    min_pos[idx] = packed;
+                    cur[h] = idx + 1;
+                }
             });
         }
 
@@ -247,9 +375,18 @@ struct RefPanGraphCodec {
             const char* sp_in = s.data();
             uint8_t* sq_out = seq.data();
             for (size_t i = 0; i < s.size(); ++i) sq_out[i] = static_cast<uint8_t>(fasta_base_to_2b(sp_in[i]) & 3);
+
+            if (force_minimizer || seq.size() > MINIMIZER_THRESHOLD) {
+                build_minimizer_from_seq();
+                prebuilt = true;
+                return;
+            }
+
+            is_minimizer = false;
+            min_offsets.clear(); min_pos.clear();
             head.assign(1u << HBITS, 0xFFFFFFFFu);
             nodes.clear();
-            if (seq.size() < K) return;
+            if (seq.size() < K) { prebuilt = true; return; }
             nodes.reserve(seq.size() / 2);
 
             uint32_t* hptr = head.data();
@@ -307,6 +444,157 @@ struct RefPanGraphCodec {
                 uint32_t slot = (start_idx + k) & PFMASK;
                 insert_one(ring_h[slot], ring_v[slot]);
             }
+            prebuilt = true;
+        }
+
+        static bool is_hxi_file(const std::string& path) {
+            std::FILE* fp = std::fopen(path.c_str(), "rb");
+            if (!fp) return false;
+            char m[4] = {};
+            bool ok = (std::fread(m, 1, 4, fp) == 4 && std::memcmp(m, HXI_MAGIC, 4) == 0);
+            std::fclose(fp);
+            return ok;
+        }
+
+        bool save_hxi(const std::string& path, uint64_t ref_hash) const {
+            std::FILE* fp = std::fopen(path.c_str(), "wb");
+            if (!fp) return false;
+            std::setvbuf(fp, nullptr, _IOFBF, 1 << 20);
+            auto wr = [&](const void* p, size_t n) -> bool {
+                return n == 0 || std::fwrite(p, 1, n, fp) == n;
+            };
+
+            uint32_t ver = 1;
+            uint64_t slen = seq.size();
+            uint8_t idx_type = is_minimizer ? 1u : 0u;
+            uint8_t mh = is_minimizer ? min_hbits : 0u;
+            uint16_t resv = 0;
+
+            bool ok = wr(HXI_MAGIC, 4) && wr(&ver, 4) && wr(&ref_hash, 8) && wr(&slen, 8)
+                   && wr(&idx_type, 1) && wr(&mh, 1) && wr(&resv, 2);
+
+            // Write 2-bit packed reference sequence (4x smaller on disk!)
+            if (ok && slen > 0) {
+                size_t psz = static_cast<size_t>((slen + 3) >> 2);
+                std::vector<uint8_t> packed(psz, 0);
+                uint8_t* pd = packed.data();
+                const uint8_t* sq = seq.data();
+                size_t i = 0;
+                for (; i + 4 <= slen; i += 4) {
+                    pd[i >> 2] = static_cast<uint8_t>(sq[i] | (sq[i + 1] << 2) | (sq[i + 2] << 4) | (sq[i + 3] << 6));
+                }
+                for (; i < slen; ++i) {
+                    pd[i >> 2] |= static_cast<uint8_t>(sq[i] << ((i & 3u) * 2));
+                }
+                ok = wr(packed.data(), packed.size());
+            }
+
+            if (ok) {
+                if (!is_minimizer) {
+                    uint32_t hsz = static_cast<uint32_t>(head.size());
+                    uint32_t nsz = static_cast<uint32_t>(nodes.size());
+                    ok = wr(&hsz, 4) && wr(&nsz, 4)
+                      && wr(head.data(), static_cast<size_t>(hsz) * sizeof(uint32_t))
+                      && wr(nodes.data(), static_cast<size_t>(nsz) * sizeof(Node));
+                } else {
+                    uint64_t osz = min_offsets.size();
+                    uint64_t psz = min_pos.size();
+                    ok = wr(&osz, 8) && wr(&psz, 8)
+                      && wr(min_offsets.data(), static_cast<size_t>(osz) * sizeof(uint32_t))
+                      && wr(min_pos.data(), static_cast<size_t>(psz) * sizeof(uint64_t));
+                }
+            }
+            if (std::fclose(fp) != 0) ok = false;
+            return ok;
+        }
+
+        bool load_hxi(const std::string& path, std::string& ref_graph_out, uint64_t& ref_hash_out, bool load_index) {
+            std::FILE* fp = std::fopen(path.c_str(), "rb");
+            if (!fp) return false;
+            std::setvbuf(fp, nullptr, _IOFBF, 1 << 20);
+            auto rd = [&](void* p, size_t n) -> bool {
+                return n == 0 || std::fread(p, 1, n, fp) == n;
+            };
+
+            char magic[4] = {};
+            uint32_t ver = 0;
+            uint64_t slen = 0;
+            uint8_t idx_type = 0, mh = 0;
+            uint16_t resv = 0;
+            if (!rd(magic, 4) || std::memcmp(magic, HXI_MAGIC, 4) != 0 ||
+                !rd(&ver, 4) || ver != 1 ||
+                !rd(&ref_hash_out, 8) || !rd(&slen, 8) ||
+                !rd(&idx_type, 1) || !rd(&mh, 1) || !rd(&resv, 2)) {
+                std::fclose(fp);
+                return false;
+            }
+
+            size_t psz = static_cast<size_t>((slen + 3) >> 2);
+            std::vector<uint8_t> packed(psz);
+            if (!rd(packed.data(), psz)) {
+                std::fclose(fp);
+                return false;
+            }
+
+            // Unpack 2-bit packed sequence into ref_graph_out (and seq if load_index)
+            ref_graph_out.resize(static_cast<size_t>(slen));
+            if (load_index) seq.resize(static_cast<size_t>(slen));
+            static constexpr uint8_t C4[4] = {'A', 'C', 'G', 'T'};
+            char* gdst = ref_graph_out.data();
+            uint8_t* sdst = load_index ? seq.data() : nullptr;
+            size_t full = static_cast<size_t>(slen >> 2);
+            for (size_t i = 0; i < full; ++i) {
+                uint8_t b = packed[i];
+                uint8_t b0 = b & 3u, b1 = (b >> 2) & 3u, b2 = (b >> 4) & 3u, b3 = (b >> 6) & 3u;
+                size_t o = i * 4;
+                gdst[o + 0] = static_cast<char>(C4[b0]);
+                gdst[o + 1] = static_cast<char>(C4[b1]);
+                gdst[o + 2] = static_cast<char>(C4[b2]);
+                gdst[o + 3] = static_cast<char>(C4[b3]);
+                if (sdst) {
+                    sdst[o + 0] = b0; sdst[o + 1] = b1; sdst[o + 2] = b2; sdst[o + 3] = b3;
+                }
+            }
+            for (size_t i = full * 4; i < static_cast<size_t>(slen); ++i) {
+                uint8_t bi = (packed[i >> 2] >> ((i & 3u) * 2)) & 3u;
+                gdst[i] = static_cast<char>(C4[bi]);
+                if (sdst) sdst[i] = bi;
+            }
+
+            if (!load_index) {
+                std::fclose(fp);
+                return true;
+            }
+
+            bool ok = true;
+            if (idx_type == 0) {
+                is_minimizer = false;
+                uint32_t hsz = 0, nsz = 0;
+                ok = rd(&hsz, 4) && rd(&nsz, 4);
+                if (ok) {
+                    head.resize(hsz);
+                    nodes.resize(nsz);
+                    ok = rd(head.data(), static_cast<size_t>(hsz) * sizeof(uint32_t))
+                      && rd(nodes.data(), static_cast<size_t>(nsz) * sizeof(Node));
+                }
+            } else if (idx_type == 1) {
+                is_minimizer = true;
+                min_hbits = mh;
+                min_hmask = (1u << min_hbits) - 1u;
+                uint64_t osz = 0, mpsz = 0;
+                ok = rd(&osz, 8) && rd(&mpsz, 8);
+                if (ok) {
+                    min_offsets.resize(static_cast<size_t>(osz));
+                    min_pos.resize(static_cast<size_t>(mpsz));
+                    ok = rd(min_offsets.data(), static_cast<size_t>(osz) * sizeof(uint32_t))
+                      && rd(min_pos.data(), static_cast<size_t>(mpsz) * sizeof(uint64_t));
+                }
+            } else {
+                ok = false;
+            }
+            std::fclose(fp);
+            if (ok) prebuilt = true;
+            return ok;
         }
     };
 
@@ -347,6 +635,8 @@ struct RefPanGraphCodec {
 
         void index_range(size_t start, size_t end, int stride) {
             if (end < start + K) return;
+            // Avoid 32-bit position truncation if graph ever exceeds 2 GB
+            if (end >= (1ULL << 31)) return;
             uint32_t mask = base_idx ? EMASK : HMASK;
             if (base_idx && head.empty()) {
                 head.assign(1u << EBITS, 0xFFFFFFFFu);
@@ -392,18 +682,20 @@ struct RefPanGraphCodec {
             uint32_t h = hash_k(canon);
             int chk = 0;
             if (base_idx) {
-                uint32_t v = base_idx->head[h];
-                if (v != 0xFFFFFFFFu) {
-                    if (__builtin_expect((v & 0x80000000u) == 0, 1)) {
-                        fn(v);
-                        ++chk;
-                    } else {
-                        uint32_t cur = v & 0x7FFFFFFFu;
-                        const auto* nd = base_idx->nodes.data();
-                        while (cur != 0xFFFFFFFFu && chk < max_hits) {
-                            fn(nd[cur].val);
-                            cur = nd[cur].next;
+                if (!base_idx->is_minimizer) {
+                    uint32_t v = base_idx->head[h];
+                    if (v != 0xFFFFFFFFu) {
+                        if (__builtin_expect((v & 0x80000000u) == 0, 1)) {
+                            fn(v);
                             ++chk;
+                        } else {
+                            uint32_t cur = v & 0x7FFFFFFFu;
+                            const auto* nd = base_idx->nodes.data();
+                            while (cur != 0xFFFFFFFFu && chk < max_hits) {
+                                fn(nd[cur].val);
+                                cur = nd[cur].next;
+                                ++chk;
+                            }
                         }
                     }
                 }
@@ -425,8 +717,118 @@ struct RefPanGraphCodec {
             }
         }
 
+        // Fast candidate diagonal verification using 4-point pre-filter + SSSE3 16-byte compare
+        inline void verify_candidate_short(
+            const uint8_t* s, uint32_t L, int64_t diag, bool st_rc,
+            int& best_mm, int& best_tested, int64_t& best_diag, bool& best_rc) const
+        {
+            const uint8_t* gseq = seq.data();
+            const int64_t gsz = static_cast<int64_t>(seq.size());
+            int qm = 0;
+            const uint32_t pts[4] = {0u, L / 3, (2 * L) / 3, L - 1};
+            const uint8_t rx = st_rc ? 3u : 0u;
+            for (int t = 0; t < 4; ++t) {
+                uint32_t jj = pts[t];
+                int64_t rp = st_rc ? (diag - jj) : (diag + jj);
+                if (rp >= 0 && rp < gsz) {
+                    int qb = base_to_2b(s[jj]);
+                    if (qb >= 0 && qb == (gseq[rp] ^ rx)) ++qm;
+                }
+            }
+            if (qm < 2) return;
+            int mm = 0, tested = 0;
+            if (!st_rc && diag >= 0 && diag + static_cast<int64_t>(L) <= gsz) {
+                const uint8_t* gp = gseq + diag;
+                uint32_t j = 0;
+#ifdef __SSSE3__
+                const __m128i lut_f = _mm_setr_epi8('A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                for (; j + 16 <= L; j += 16) {
+                    __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + j));
+                    __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
+                    uint32_t eq = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_f, hv), sv)));
+                    if (__builtin_expect(eq == 0xFFFFu, 1)) {
+                        mm += 16; tested += 16;
+                    } else {
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            int qb = base_to_2b(s[j + k]);
+                            if (qb >= 0) { ++tested; if (qb == gp[j + k]) ++mm; }
+                        }
+                    }
+                }
+#endif
+                for (; j < L; ++j) {
+                    int qb = base_to_2b(s[j]);
+                    if (qb >= 0) { ++tested; if (qb == gp[j]) ++mm; }
+                }
+            } else if (st_rc && diag < gsz && diag + 1 >= static_cast<int64_t>(L)) {
+                const uint8_t* gp = gseq + diag;
+                uint32_t j = 0;
+#ifdef __SSSE3__
+                const __m128i lut_r = _mm_setr_epi8('T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                const __m128i rev_s = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+                for (; j + 16 <= L; j += 16) {
+                    __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp - static_cast<int64_t>(j) - 15));
+                    __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
+                    uint32_t eq = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_r, _mm_shuffle_epi8(hv, rev_s)), sv)));
+                    if (__builtin_expect(eq == 0xFFFFu, 1)) {
+                        mm += 16; tested += 16;
+                    } else {
+                        for (uint32_t k = 0; k < 16; ++k) {
+                            int qb = base_to_2b(s[j + k]);
+                            if (qb >= 0) { ++tested; if (qb == (gp[-static_cast<int64_t>(j + k)] ^ 3)) ++mm; }
+                        }
+                    }
+                }
+#endif
+                for (; j < L; ++j) {
+                    int qb = base_to_2b(s[j]);
+                    if (qb >= 0) { ++tested; if (qb == (gp[-static_cast<int64_t>(j)] ^ 3)) ++mm; }
+                }
+            } else {
+                for (uint32_t j = 0; j < L; ++j) {
+                    int64_t rp = st_rc ? (diag - j) : (diag + j);
+                    if (rp < 0 || rp >= gsz) continue;
+                    int qb = base_to_2b(s[j]);
+                    if (qb >= 0) { ++tested; if (qb == (gseq[rp] ^ rx)) ++mm; }
+                }
+            }
+            if (tested >= 20 && mm > best_mm) {
+                best_mm = mm; best_tested = tested; best_diag = diag; best_rc = st_rc;
+            }
+        }
+
         Anchor find_local(const uint8_t* s, uint32_t L, uint32_t q_off, int64_t exp_rp, bool st_rc) const {
             Anchor res;
+            if (base_idx && base_idx->is_minimizer) {
+                constexpr int MK = BaseRefIndex::MK;
+                constexpr uint64_t MKMASK = BaseRefIndex::MKMASK;
+                if (q_off + MK > L) return res;
+                uint64_t fk = 0, rk = 0;
+                int vk = 0;
+                uint32_t lim = std::min<uint32_t>(L, q_off + 64 + MK);
+                int64_t best_d = INT64_MAX, best_rp = 0;
+                for (uint32_t j = q_off; j < lim; ++j) {
+                    int b = base_to_2b(s[j]);
+                    if (b < 0) { vk = 0; continue; }
+                    fk = ((fk << 2) | static_cast<uint64_t>(b)) & MKMASK;
+                    rk = (rk >> 2) | (static_cast<uint64_t>(b ^ 3) << (2 * (MK - 1)));
+                    if (++vk >= MK) {
+                        uint32_t dq = (j - (MK - 1)) - q_off;
+                        bool q_rc = (rk < fk);
+                        uint64_t h64 = BaseRefIndex::hash_k19(q_rc ? rk : fk);
+                        base_idx->for_each_min_hit(h64, 24, [&](uint64_t rpos, bool r_rc) {
+                            if ((q_rc != r_rc) == st_rc) {
+                                int64_t rp0 = st_rc ? (static_cast<int64_t>(rpos) + (MK - 1) + dq)
+                                                    : (static_cast<int64_t>(rpos) - static_cast<int64_t>(dq));
+                                int64_t d = std::abs(rp0 - exp_rp);
+                                if (d <= 4096 && d < best_d) { best_d = d; best_rp = rp0; }
+                            }
+                        });
+                    }
+                }
+                if (best_d <= 4096) { res.found = true; res.ref_pos = best_rp; res.rc = st_rc; }
+                return res;
+            }
             if (q_off + K > L) return res;
             for (uint32_t dq = 0; dq <= 24 && q_off + dq + K <= L; dq += 2) {
                 uint32_t kmer = 0; bool ok = true;
@@ -454,13 +856,132 @@ struct RefPanGraphCodec {
             return res;
         }
 
+        Anchor map_initial_minimizer(const uint8_t* s, uint32_t L) const {
+            Anchor best;
+            constexpr int MK = BaseRefIndex::MK;
+            constexpr int MW = BaseRefIndex::MW;
+            constexpr uint64_t MKMASK = BaseRefIndex::MKMASK;
+            if (L < static_cast<uint32_t>(MK) || seq.empty()) return best;
+
+            const int64_t gsz = static_cast<int64_t>(seq.size());
+            uint32_t scan_L = (L <= 400) ? L : std::min<uint32_t>(L, 4096u);
+
+            // Extract read minimizers (exact same (w=10, k=19) scheme as BaseRefIndex!)
+            struct QMin { uint64_t h; uint32_t pos; uint8_t rc; };
+            QMin qmins[512];
+            int nq = 0;
+            {
+                struct WItem { uint64_t h; uint32_t pos; uint8_t rc; };
+                WItem dq[16];
+                uint32_t dhead = 0, dtail = 0;
+                uint64_t fk = 0, rk = 0;
+                int vk = 0;
+                uint32_t last_pos = UINT32_MAX;
+                for (uint32_t j = 0; j < scan_L; ++j) {
+                    int b = base_to_2b(s[j]);
+                    if (b < 0) { vk = 0; dhead = dtail = 0; continue; }
+                    fk = ((fk << 2) | static_cast<uint64_t>(b)) & MKMASK;
+                    rk = (rk >> 2) | (static_cast<uint64_t>(b ^ 3) << (2 * (MK - 1)));
+                    if (++vk >= MK) {
+                        uint32_t pos = j - (MK - 1);
+                        bool is_rc = (rk < fk);
+                        uint64_t h = BaseRefIndex::hash_k19(is_rc ? rk : fk);
+                        while (dtail != dhead && dq[(dtail - 1u) & 15u].h > h) --dtail;
+                        dq[dtail & 15u] = {h, pos, static_cast<uint8_t>(is_rc ? 1u : 0u)};
+                        ++dtail;
+                        while (dtail != dhead && dq[dhead & 15u].pos + MW <= pos) ++dhead;
+                        if (vk >= MK + MW - 1) {
+                            const WItem& cur = dq[dhead & 15u];
+                            if (cur.pos != last_pos && nq < 512) {
+                                last_pos = cur.pos;
+                                qmins[nq++] = {cur.h, cur.pos, cur.rc};
+                            }
+                        }
+                    }
+                }
+                if (nq == 0 && dtail != dhead) {
+                    const WItem& cur = dq[dhead & 15u];
+                    qmins[nq++] = {cur.h, cur.pos, cur.rc};
+                }
+            }
+
+            if (L <= 400) {
+                int best_mm = 0, best_tested = 0;
+                int64_t best_diag = 0;
+                bool best_rc = false;
+                for (int qi = 0; qi < nq; ++qi) {
+                    uint32_t p = qmins[qi].pos;
+                    bool q_rc = qmins[qi].rc != 0;
+                    base_idx->for_each_min_hit(qmins[qi].h, 16, [&](uint64_t rpos, bool r_rc) {
+                        bool st_rc = (q_rc != r_rc);
+                        int64_t diag = st_rc ? (static_cast<int64_t>(rpos) + (MK - 1) + p)
+                                             : (static_cast<int64_t>(rpos) - static_cast<int64_t>(p));
+                        verify_candidate_short(s, L, diag, st_rc, best_mm, best_tested, best_diag, best_rc);
+                    });
+                    if (best_tested >= 20 && best_mm * 100 >= best_tested * 90) {
+                        best.found = true;
+                        best.ref_pos = std::clamp<int64_t>(best_diag, 0, gsz - 1);
+                        best.rc = best_rc;
+                        return best;
+                    }
+                }
+                if (best_tested >= 20 && best_mm * 100 >= best_tested * 68) {
+                    best.found = true;
+                    best.ref_pos = std::clamp<int64_t>(best_diag, 0, gsz - 1);
+                    best.rc = best_rc;
+                    return best;
+                }
+                return best;
+            }
+
+            // Long read diagonal voting via minimizers
+            struct Vote { int64_t key; int cnt; };
+            Vote vtab[512];
+            for (int i = 0; i < 512; ++i) vtab[i] = {INT64_MIN, 0};
+            int best_v = 0; int64_t best_k = 0;
+            for (int qi = 0; qi < nq; ++qi) {
+                uint32_t p = qmins[qi].pos;
+                bool q_rc = qmins[qi].rc != 0;
+                base_idx->for_each_min_hit(qmins[qi].h, 16, [&](uint64_t rpos, bool r_rc) {
+                    bool st_rc = (q_rc != r_rc);
+                    int64_t diag = st_rc ? (static_cast<int64_t>(rpos) + (MK - 1) + p)
+                                         : (static_cast<int64_t>(rpos) - static_cast<int64_t>(p));
+                    int64_t qdiag = diag >> 6;
+                    int64_t key = (qdiag << 1) | (st_rc ? 1 : 0);
+                    uint32_t slot = static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ULL) >> 55);
+                    for (int pr = 0; pr < 8; ++pr) {
+                        uint32_t idx = (slot + pr) & 511;
+                        if (vtab[idx].key == INT64_MIN) {
+                            vtab[idx] = {key, 1};
+                            if (1 > best_v) { best_v = 1; best_k = key; }
+                            break;
+                        } else if (vtab[idx].key == key) {
+                            if (++vtab[idx].cnt > best_v) { best_v = vtab[idx].cnt; best_k = key; }
+                            break;
+                        }
+                    }
+                });
+            }
+            if (best_v < 2) return best;
+            bool st_rc = (best_k & 1) != 0;
+            int64_t diag = (best_k >> 1) << 6;
+            auto loc = find_local(s, L, 0, diag, st_rc);
+            if (loc.found) diag = loc.ref_pos;
+            best.found = true;
+            best.ref_pos = std::clamp<int64_t>(diag, 0, gsz - 1);
+            best.rc = st_rc;
+            return best;
+        }
+
         Anchor map_initial(const uint8_t* s, uint32_t L) const {
+            if (base_idx && base_idx->is_minimizer) {
+                return map_initial_minimizer(s, L);
+            }
             Anchor best;
             if (L < K || seq.empty()) return best;
 
             // Fast 3-seed early-exit path for short reads: avoids 22 DRAM misses + 8KB stack init on 95%+ of reads!
             if (L <= 400) {
-                const uint8_t* gseq = seq.data();
                 const int64_t gsz = static_cast<int64_t>(seq.size());
                 uint32_t seeds[3];
                 int nseeds = 0;
@@ -490,78 +1011,7 @@ struct RefPanGraphCodec {
                         bool st_rc = (q_rc != r_rc);
                         int64_t diag = st_rc ? (static_cast<int64_t>(rpos) + (K - 1) + p)
                                              : (static_cast<int64_t>(rpos) - static_cast<int64_t>(p));
-                        // Quick 4-point filter before full scan
-                        int qm = 0;
-                        const uint32_t pts[4] = {0u, L / 3, (2 * L) / 3, L - 1};
-                        const uint8_t rx = st_rc ? 3u : 0u;
-                        for (int t = 0; t < 4; ++t) {
-                            uint32_t jj = pts[t];
-                            int64_t rp = st_rc ? (diag - jj) : (diag + jj);
-                            if (rp >= 0 && rp < gsz) {
-                                int qb = base_to_2b(s[jj]);
-                                if (qb >= 0 && qb == (gseq[rp] ^ rx)) ++qm;
-                            }
-                        }
-                        if (qm < 2) return;
-                        int mm = 0, tested = 0;
-                        if (!st_rc && diag >= 0 && diag + static_cast<int64_t>(L) <= gsz) {
-                            const uint8_t* gp = gseq + diag;
-                            uint32_t j = 0;
-#ifdef __SSSE3__
-                            const __m128i lut_f = _mm_setr_epi8('A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0);
-                            for (; j + 16 <= L; j += 16) {
-                                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + j));
-                                __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
-                                uint32_t eq = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_f, hv), sv)));
-                                if (__builtin_expect(eq == 0xFFFFu, 1)) {
-                                    mm += 16; tested += 16;
-                                } else {
-                                    for (uint32_t k = 0; k < 16; ++k) {
-                                        int qb = base_to_2b(s[j + k]);
-                                        if (qb >= 0) { ++tested; if (qb == gp[j + k]) ++mm; }
-                                    }
-                                }
-                            }
-#endif
-                            for (; j < L; ++j) {
-                                int qb = base_to_2b(s[j]);
-                                if (qb >= 0) { ++tested; if (qb == gp[j]) ++mm; }
-                            }
-                        } else if (st_rc && diag < gsz && diag + 1 >= static_cast<int64_t>(L)) {
-                            const uint8_t* gp = gseq + diag;
-                            uint32_t j = 0;
-#ifdef __SSSE3__
-                            const __m128i lut_r = _mm_setr_epi8('T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0);
-                            const __m128i rev_s = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
-                            for (; j + 16 <= L; j += 16) {
-                                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp - static_cast<int64_t>(j) - 15));
-                                __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
-                                uint32_t eq = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_r, _mm_shuffle_epi8(hv, rev_s)), sv)));
-                                if (__builtin_expect(eq == 0xFFFFu, 1)) {
-                                    mm += 16; tested += 16;
-                                } else {
-                                    for (uint32_t k = 0; k < 16; ++k) {
-                                        int qb = base_to_2b(s[j + k]);
-                                        if (qb >= 0) { ++tested; if (qb == (gp[-static_cast<int64_t>(j + k)] ^ 3)) ++mm; }
-                                    }
-                                }
-                            }
-#endif
-                            for (; j < L; ++j) {
-                                int qb = base_to_2b(s[j]);
-                                if (qb >= 0) { ++tested; if (qb == (gp[-static_cast<int64_t>(j)] ^ 3)) ++mm; }
-                            }
-                        } else {
-                            for (uint32_t j = 0; j < L; ++j) {
-                                int64_t rp = st_rc ? (diag - j) : (diag + j);
-                                if (rp < 0 || rp >= gsz) continue;
-                                int qb = base_to_2b(s[j]);
-                                if (qb >= 0) { ++tested; if (qb == (gseq[rp] ^ rx)) ++mm; }
-                            }
-                        }
-                        if (tested >= 20 && mm > best_mm) {
-                            best_mm = mm; best_tested = tested; best_diag = diag; best_rc = st_rc;
-                        }
+                        verify_candidate_short(s, L, diag, st_rc, best_mm, best_tested, best_diag, best_rc);
                     });
                     if (best_tested >= 20 && best_mm * 100 >= best_tested * 90) {
                         best.found = true;

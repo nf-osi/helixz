@@ -372,4 +372,66 @@ inline BioTransformResult transform_ref_pileup_bio(
     return out;
 }
 
+// Reference-free minimizer read clustering (-R without -r):
+// Computes each read's minimum canonical 15-mer (hash, offset) and sorts reads so overlapping
+// genomic reads land consecutively — boosting DNA anchor hit rates & Golomb-Rice runs with 100% bit-exact reads!
+inline std::vector<uint32_t> cluster_reads_minimizer(
+    const uint8_t* raw_buf,
+    const FastqBlock& blk)
+{
+    const size_t N = blk.records.size();
+    std::vector<uint32_t> order(N);
+    for (size_t i = 0; i < N; ++i) order[i] = static_cast<uint32_t>(i);
+    if (N < 4) return order;
+
+    constexpr int K = 15;
+    constexpr uint32_t KMASK = (1u << (2 * K)) - 1u;
+    struct Key { uint64_t sig; uint32_t idx; };
+    std::vector<Key> keys(N);
+
+    auto mix30 = [](uint32_t k) -> uint32_t {
+        uint64_t x = k;
+        x ^= x >> 16; x *= 0x7feb352dULL;
+        x ^= x >> 15; x *= 0x846ca68bULL;
+        x ^= x >> 16;
+        return static_cast<uint32_t>(x);
+    };
+
+    for (size_t i = 0; i < N; ++i) {
+        const uint8_t* s = raw_buf + blk.records[i].seq.off;
+        uint32_t L = blk.records[i].seq.len;
+        uint32_t best_h = 0xFFFFFFFFu;
+        uint32_t best_off = 0;
+        uint32_t best_rc = 0;
+        uint32_t fk = 0, rk = 0;
+        int vk = 0;
+        uint32_t scan_lim = std::min<uint32_t>(L, 2048u);
+        for (uint32_t j = 0; j < scan_lim; ++j) {
+            int b = RefPanGraphCodec::fasta_base_to_2b(static_cast<char>(s[j]));
+            if (b < 0) { vk = 0; continue; }
+            fk = ((fk << 2) | static_cast<uint32_t>(b)) & KMASK;
+            rk = (rk >> 2) | (static_cast<uint32_t>(b ^ 3) << (2 * (K - 1)));
+            if (++vk >= K) {
+                bool is_rc = (rk < fk);
+                uint32_t canon = is_rc ? rk : fk;
+                uint32_t h = mix30(canon);
+                if (h < best_h) {
+                    best_h = h;
+                    best_off = is_rc ? (scan_lim - 1u - j) : (j - (K - 1u));
+                    best_rc = is_rc ? 1u : 0u;
+                }
+            }
+        }
+        // Pack (best_h << 32) | ((best_off & 0xFFFF) << 1) | best_rc for exact overlap ordering
+        keys[i].sig = (static_cast<uint64_t>(best_h) << 32) | ((static_cast<uint64_t>(best_off & 0xFFFFu) << 1) | best_rc);
+        keys[i].idx = static_cast<uint32_t>(i);
+    }
+
+    std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
+        return a.sig < b.sig;
+    });
+    for (size_t i = 0; i < N; ++i) order[i] = keys[i].idx;
+    return order;
+}
+
 } // namespace helixz

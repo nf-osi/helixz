@@ -1,15 +1,16 @@
 CXX := g++
 CXXFLAGS := -O3 -std=c++20 -march=native -flto=auto -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -pthread
-HDRS := src/range_coder.hpp src/fastq_parser.hpp src/header_codec.hpp src/dna_codec.hpp src/qual_codec.hpp src/paq_qual_codec.hpp src/ref_dna_codec.hpp src/bio_lossy.hpp
+LDLIBS := -lz
+HDRS := src/range_coder.hpp src/fastq_parser.hpp src/header_codec.hpp src/dna_codec.hpp src/qual_codec.hpp src/paq_qual_codec.hpp src/ref_dna_codec.hpp src/bio_lossy.hpp src/stream_io.hpp src/fast_codec.hpp src/helixz_core.hpp
 
 all: helixz
 
 helixz: src/main.cpp $(HDRS)
-	$(CXX) $(CXXFLAGS) src/main.cpp -o helixz
+	$(CXX) $(CXXFLAGS) src/main.cpp -o helixz $(LDLIBS)
 
 pgo: src/main.cpp $(HDRS)
 	rm -rf /tmp/helixz_pgo
-	$(CXX) $(CXXFLAGS) -fprofile-generate=/tmp/helixz_pgo src/main.cpp -o helixz
+	$(CXX) $(CXXFLAGS) -fprofile-generate=/tmp/helixz_pgo src/main.cpp -o helixz $(LDLIBS)
 	./helixz c -2 testdata/01_illumina_wgs_ERR022075.fastq /tmp/helixz_pgo_1.hxz
 	./helixz d /tmp/helixz_pgo_1.hxz /tmp/helixz_pgo_1.fq
 	./helixz c -1 testdata/08_human_wgs.fastq /tmp/helixz_pgo_2.hxz
@@ -20,8 +21,8 @@ pgo: src/main.cpp $(HDRS)
 	./helixz d /tmp/helixz_pgo_4.hxz /tmp/helixz_pgo_4.fq
 	./helixz c -2 -r experiments/refs/ecoli_K12_MG1655.fa testdata/01_illumina_wgs_ERR022075.fastq /tmp/helixz_pgo_5.hxz
 	./helixz d -r experiments/refs/ecoli_K12_MG1655.fa /tmp/helixz_pgo_5.hxz /tmp/helixz_pgo_5.fq
-	$(CXX) $(CXXFLAGS) -fprofile-use=/tmp/helixz_pgo -fprofile-correction -Wno-missing-profile src/main.cpp -o helixz
+	$(CXX) $(CXXFLAGS) -fprofile-use=/tmp/helixz_pgo -fprofile-correction -Wno-missing-profile src/main.cpp -o helixz $(LDLIBS)
 	rm -rf /tmp/helixz_pgo /tmp/helixz_pgo_*.hxz /tmp/helixz_pgo_*.fq
 
 clean:
-	rm -f helixz
+	rm -f helixz libhelixz.a src/libhelixz.o
