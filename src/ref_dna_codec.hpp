@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <array>
+#include <mutex>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -81,18 +82,38 @@ struct RefPanGraphCodec {
     }
 
     static std::string load_fasta_seq(const std::string& path) {
-        std::ifstream f(path);
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) return {};
-        std::string line, seq;
-        seq.reserve(5000000);
-        while (std::getline(f, line)) {
-            if (!line.empty() && line[0] == '>') continue;
-            for (char c : line) {
-                int b = fasta_base_to_2b(c);
-                if (b >= 0) seq.push_back(static_cast<char>(b2c(b)));
-                else if (c == 'N' || c == 'n') seq.push_back('A');
+        std::streamsize fsz = f.tellg();
+        if (fsz <= 0) return {};
+        f.seekg(0, std::ios::beg);
+        std::string raw(static_cast<size_t>(fsz), '\0');
+        if (!f.read(&raw[0], fsz)) return {};
+        std::string seq;
+        seq.resize(static_cast<size_t>(fsz));
+        const char* p = raw.data();
+        const char* end = p + raw.size();
+        char* dst = &seq[0];
+        bool at_bol = true;
+        while (p < end) {
+            if (at_bol && *p == '>') {
+                const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+                if (!nl) break;
+                p = nl + 1;
+                continue;
             }
+            const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            const char* lend = nl ? nl : end;
+            for (; p < lend; ++p) {
+                char c = *p;
+                int b = fasta_base_to_2b(c);
+                if (__builtin_expect(b >= 0, 1)) *dst++ = static_cast<char>(b2c(b));
+                else if (c == 'N' || c == 'n') *dst++ = 'A';
+            }
+            if (nl) p = nl + 1;
+            at_bol = true;
         }
+        seq.resize(static_cast<size_t>(dst - seq.data()));
         return seq;
     }
 
@@ -187,10 +208,16 @@ struct RefPanGraphCodec {
         return true;
     }
 
-    // Immutable base reference index built ONCE per run and shared read-only across all blocks/threads!
+    // Immutable base reference index built ONCE lazily (thread-safe) and shared read-only across all blocks/threads!
+    // Stores single-hit buckets inline in head[h] (bit 31 == 0) to eliminate pos/next indirections for >75% of k-mers,
+    // with compact 8-byte {val, next} overflow nodes for colliding buckets (preserving exact newest-first order).
     struct BaseRefIndex {
+        struct Node { uint32_t val; uint32_t next; };
+        const std::string* bound_ref = nullptr;
         std::vector<uint8_t> seq;
-        std::vector<uint32_t> head, pos, next;
+        std::vector<uint32_t> head;
+        std::vector<Node> nodes;
+        mutable std::once_flag build_once;
 
         static inline uint32_t hash_k(uint32_t k) {
             uint64_t x = k;
@@ -206,27 +233,79 @@ struct RefPanGraphCodec {
                    (3u ^ ((k >> 24) & 3u));
         }
 
+        void bind(const std::string& s) { bound_ref = &s; }
+
+        void ensure_built() const {
+            if (!bound_ref) return;
+            std::call_once(build_once, [&]() {
+                const_cast<BaseRefIndex*>(this)->build(*bound_ref);
+            });
+        }
+
         void build(const std::string& s) {
             seq.resize(s.size());
-            for (size_t i = 0; i < s.size(); ++i) seq[i] = static_cast<uint8_t>(fasta_base_to_2b(s[i]) & 3);
+            const char* sp_in = s.data();
+            uint8_t* sq_out = seq.data();
+            for (size_t i = 0; i < s.size(); ++i) sq_out[i] = static_cast<uint8_t>(fasta_base_to_2b(sp_in[i]) & 3);
             head.assign(1u << HBITS, 0xFFFFFFFFu);
-            pos.clear(); next.clear();
-            pos.reserve(seq.size());
-            next.reserve(seq.size());
+            nodes.clear();
             if (seq.size() < K) return;
+            nodes.reserve(seq.size() / 2);
+
+            uint32_t* hptr = head.data();
+            auto insert_one = [&](uint32_t h, uint32_t packed) {
+                uint32_t cur = hptr[h];
+                if (__builtin_expect(cur == 0xFFFFFFFFu, 1)) {
+                    if (__builtin_expect((packed & 0x80000000u) == 0, 1)) {
+                        hptr[h] = packed;
+                    } else {
+                        uint32_t id = static_cast<uint32_t>(nodes.size());
+                        nodes.push_back({packed, 0xFFFFFFFFu});
+                        hptr[h] = 0x80000000u | id;
+                    }
+                } else if ((cur & 0x80000000u) == 0) {
+                    uint32_t id0 = static_cast<uint32_t>(nodes.size());
+                    nodes.push_back({cur, 0xFFFFFFFFu});
+                    nodes.push_back({packed, id0});
+                    hptr[h] = 0x80000000u | (id0 + 1u);
+                } else {
+                    uint32_t id = static_cast<uint32_t>(nodes.size());
+                    nodes.push_back({packed, cur & 0x7FFFFFFFu});
+                    hptr[h] = 0x80000000u | id;
+                }
+            };
+
+            constexpr uint32_t PF = 32;
+            constexpr uint32_t PFMASK = PF - 1;
+            uint32_t ring_h[PF];
+            uint32_t ring_v[PF];
+            uint32_t rcount = 0;
+
             uint32_t kmer = 0; int valid = 0;
-            for (size_t i = 0; i < seq.size(); ++i) {
-                kmer = ((kmer << 2) | seq[i]) & KMASK;
+            const size_t n = seq.size();
+            for (size_t i = 0; i < n; ++i) {
+                kmer = ((kmer << 2) | sq_out[i]) & KMASK;
                 if (++valid >= K) {
                     uint32_t sp = static_cast<uint32_t>(i - (K - 1));
                     uint32_t rk = rc_k(kmer);
                     bool is_rc = rk < kmer;
                     uint32_t h = hash_k(is_rc ? rk : kmer);
-                    uint32_t id = static_cast<uint32_t>(pos.size());
-                    pos.push_back((sp << 1) | (is_rc ? 1u : 0u));
-                    next.push_back(head[h]);
-                    head[h] = id;
+                    uint32_t packed = (sp << 1) | (is_rc ? 1u : 0u);
+                    __builtin_prefetch(&hptr[h], 1, 0);
+                    uint32_t slot = rcount & PFMASK;
+                    if (__builtin_expect(rcount >= PF, 1)) {
+                        insert_one(ring_h[slot], ring_v[slot]);
+                    }
+                    ring_h[slot] = h;
+                    ring_v[slot] = packed;
+                    ++rcount;
                 }
+            }
+            uint32_t rem = (rcount < PF) ? rcount : PF;
+            uint32_t start_idx = rcount - rem;
+            for (uint32_t k = 0; k < rem; ++k) {
+                uint32_t slot = (start_idx + k) & PFMASK;
+                insert_one(ring_h[slot], ring_v[slot]);
             }
         }
     };
@@ -245,6 +324,7 @@ struct RefPanGraphCodec {
         static inline uint32_t rc_k(uint32_t k) { return BaseRefIndex::rc_k(k); }
 
         void init_from_base(const BaseRefIndex* base) {
+            base->ensure_built();
             base_idx = base;
             seq = base->seq;
             alt_vote.assign(seq.size(), 0);
@@ -312,11 +392,20 @@ struct RefPanGraphCodec {
             uint32_t h = hash_k(canon);
             int chk = 0;
             if (base_idx) {
-                uint32_t cur = base_idx->head[h];
-                while (cur != 0xFFFFFFFFu && chk < max_hits) {
-                    fn(base_idx->pos[cur]);
-                    cur = base_idx->next[cur];
-                    ++chk;
+                uint32_t v = base_idx->head[h];
+                if (v != 0xFFFFFFFFu) {
+                    if (__builtin_expect((v & 0x80000000u) == 0, 1)) {
+                        fn(v);
+                        ++chk;
+                    } else {
+                        uint32_t cur = v & 0x7FFFFFFFu;
+                        const auto* nd = base_idx->nodes.data();
+                        while (cur != 0xFFFFFFFFu && chk < max_hits) {
+                            fn(nd[cur].val);
+                            cur = nd[cur].next;
+                            ++chk;
+                        }
+                    }
                 }
                 if (!head.empty() && chk < max_hits) {
                     uint32_t cur2 = head[h & EMASK];
@@ -417,13 +506,48 @@ struct RefPanGraphCodec {
                         int mm = 0, tested = 0;
                         if (!st_rc && diag >= 0 && diag + static_cast<int64_t>(L) <= gsz) {
                             const uint8_t* gp = gseq + diag;
-                            for (uint32_t j = 0; j < L; ++j) {
+                            uint32_t j = 0;
+#ifdef __SSSE3__
+                            const __m128i lut_f = _mm_setr_epi8('A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                            for (; j + 16 <= L; j += 16) {
+                                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + j));
+                                __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
+                                uint32_t eq = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_f, hv), sv)));
+                                if (__builtin_expect(eq == 0xFFFFu, 1)) {
+                                    mm += 16; tested += 16;
+                                } else {
+                                    for (uint32_t k = 0; k < 16; ++k) {
+                                        int qb = base_to_2b(s[j + k]);
+                                        if (qb >= 0) { ++tested; if (qb == gp[j + k]) ++mm; }
+                                    }
+                                }
+                            }
+#endif
+                            for (; j < L; ++j) {
                                 int qb = base_to_2b(s[j]);
                                 if (qb >= 0) { ++tested; if (qb == gp[j]) ++mm; }
                             }
                         } else if (st_rc && diag < gsz && diag + 1 >= static_cast<int64_t>(L)) {
                             const uint8_t* gp = gseq + diag;
-                            for (uint32_t j = 0; j < L; ++j) {
+                            uint32_t j = 0;
+#ifdef __SSSE3__
+                            const __m128i lut_r = _mm_setr_epi8('T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                            const __m128i rev_s = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+                            for (; j + 16 <= L; j += 16) {
+                                __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp - static_cast<int64_t>(j) - 15));
+                                __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
+                                uint32_t eq = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_r, _mm_shuffle_epi8(hv, rev_s)), sv)));
+                                if (__builtin_expect(eq == 0xFFFFu, 1)) {
+                                    mm += 16; tested += 16;
+                                } else {
+                                    for (uint32_t k = 0; k < 16; ++k) {
+                                        int qb = base_to_2b(s[j + k]);
+                                        if (qb >= 0) { ++tested; if (qb == (gp[-static_cast<int64_t>(j + k)] ^ 3)) ++mm; }
+                                    }
+                                }
+                            }
+#endif
+                            for (; j < L; ++j) {
                                 int qb = base_to_2b(s[j]);
                                 if (qb >= 0) { ++tested; if (qb == (gp[-static_cast<int64_t>(j)] ^ 3)) ++mm; }
                             }
@@ -519,6 +643,38 @@ struct RefPanGraphCodec {
         if (qp <= 15) return 1;
         if (qp <= 27) return 2;
         return 3;
+    }
+
+    static inline void scan_qual_summary_simd(const uint8_t* q, uint32_t L, int& out_min_qb, int& out_last_lowq) {
+        if (!q) { out_min_qb = 3; out_last_lowq = -1; return; }
+        uint8_t min_ch = 255;
+        int last_lq = -1;
+        uint32_t j = 0;
+#ifdef __SSE2__
+        __m128i vmin = _mm_set1_epi8(static_cast<char>(255));
+        const __m128i v48 = _mm_set1_epi8(48);
+        for (; j + 16 <= L; j += 16) {
+            __m128i vq = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + j));
+            vmin = _mm_min_epu8(vmin, vq);
+            uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(vq, v48), vq)));
+            if (__builtin_expect(m != 0, 0)) {
+                last_lq = static_cast<int>(j) + (31 - __builtin_clz(m));
+            }
+        }
+        // Horizontal unsigned byte minimum across 16 lanes
+        vmin = _mm_min_epu8(vmin, _mm_srli_si128(vmin, 8));
+        vmin = _mm_min_epu8(vmin, _mm_srli_si128(vmin, 4));
+        vmin = _mm_min_epu8(vmin, _mm_srli_si128(vmin, 2));
+        vmin = _mm_min_epu8(vmin, _mm_srli_si128(vmin, 1));
+        min_ch = static_cast<uint8_t>(_mm_cvtsi128_si32(vmin) & 0xFF);
+#endif
+        for (; j < L; ++j) {
+            uint8_t c = q[j];
+            if (c < min_ch) min_ch = c;
+            if (c <= 48) last_lq = static_cast<int>(j);
+        }
+        out_min_qb = qual_bin4(min_ch);
+        out_last_lowq = last_lq;
     }
 
     static inline void wait_qual_read(const std::atomic<uint32_t>* ready_ptr, uint32_t ri) {
@@ -652,35 +808,81 @@ struct RefPanGraphCodec {
 
             // SAGe streaming fast path for short mapped reads, enhanced with Phred quality conditioning
             if (!is_long && L > 0) {
-                int min_qb = 3;
-                int last_lowq = -1;
-                if (q) {
-                    for (uint32_t j = 0; j < L; ++j) {
-                        int qb4 = qual_bin4(q[j]);
-                        if (qb4 < min_qb) min_qb = qb4;
-                        if (qb4 <= 1) last_lowq = static_cast<int>(j);
-                    }
-                }
+                int min_qb = 3, last_lowq = -1;
+                scan_qual_summary_simd(q, L, min_qb, last_lowq);
                 int64_t end_rp = rpos + static_cast<int64_t>(L - 1) * step;
                 bool clean = (rpos >= 0 && rpos < gsz && end_rp >= 0 && end_rp < gsz);
                 uint16_t mm_pos[16];
                 uint8_t mm_qb[16], mm_rb[16], mm_pb[16];
                 int nmm = 0;
                 if (clean) {
-                    int pb = 0;
-                    for (uint32_t j = 0; j < L; ++j) {
-                        int qb = base_to_2b(s[j]);
-                        if (__builtin_expect(qb < 0, 0)) { clean = false; break; }
-                        int rb = gseq[rpos + static_cast<int64_t>(j) * step] ^ rc_xor;
-                        if (__builtin_expect(qb != rb, 0)) {
-                            if (nmm >= 16) { clean = false; break; }
-                            mm_pos[nmm] = static_cast<uint16_t>(j);
-                            mm_qb[nmm] = static_cast<uint8_t>(qb);
-                            mm_rb[nmm] = static_cast<uint8_t>(rb);
-                            mm_pb[nmm] = static_cast<uint8_t>(pb);
-                            ++nmm;
+                    uint32_t j = 0;
+#ifdef __SSSE3__
+                    if (!anc.rc) {
+                        const __m128i lut_f = _mm_setr_epi8('A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                        const uint8_t* gp = gseq + rpos;
+                        for (; j + 16 <= L; j += 16) {
+                            __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + j));
+                            __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
+                            uint32_t mm = static_cast<uint32_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_f, hv), sv))) & 0xFFFFu;
+                            if (__builtin_expect(mm != 0, 0)) {
+                                while (mm != 0) {
+                                    uint32_t pj = j + static_cast<uint32_t>(__builtin_ctz(mm));
+                                    mm &= mm - 1u;
+                                    int qb = base_to_2b(s[pj]);
+                                    if (__builtin_expect(qb < 0 || nmm >= 16, 0)) { clean = false; break; }
+                                    int rb = gp[pj];
+                                    mm_pos[nmm] = static_cast<uint16_t>(pj);
+                                    mm_qb[nmm] = static_cast<uint8_t>(qb);
+                                    mm_rb[nmm] = static_cast<uint8_t>(rb);
+                                    mm_pb[nmm] = static_cast<uint8_t>((pj == 0) ? 0 : base_to_2b(s[pj - 1]));
+                                    ++nmm;
+                                }
+                                if (!clean) break;
+                            }
                         }
-                        pb = qb;
+                    } else {
+                        const __m128i lut_r = _mm_setr_epi8('T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                        const __m128i rev_s = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+                        const uint8_t* gp = gseq + rpos;
+                        for (; j + 16 <= L; j += 16) {
+                            __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp - static_cast<int64_t>(j) - 15));
+                            __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + j));
+                            uint32_t mm = static_cast<uint32_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(lut_r, _mm_shuffle_epi8(hv, rev_s)), sv))) & 0xFFFFu;
+                            if (__builtin_expect(mm != 0, 0)) {
+                                while (mm != 0) {
+                                    uint32_t pj = j + static_cast<uint32_t>(__builtin_ctz(mm));
+                                    mm &= mm - 1u;
+                                    int qb = base_to_2b(s[pj]);
+                                    if (__builtin_expect(qb < 0 || nmm >= 16, 0)) { clean = false; break; }
+                                    int rb = gp[-static_cast<int64_t>(pj)] ^ 3;
+                                    mm_pos[nmm] = static_cast<uint16_t>(pj);
+                                    mm_qb[nmm] = static_cast<uint8_t>(qb);
+                                    mm_rb[nmm] = static_cast<uint8_t>(rb);
+                                    mm_pb[nmm] = static_cast<uint8_t>((pj == 0) ? 0 : base_to_2b(s[pj - 1]));
+                                    ++nmm;
+                                }
+                                if (!clean) break;
+                            }
+                        }
+                    }
+#endif
+                    if (clean) {
+                        int pb = (j == 0) ? 0 : base_to_2b(s[j - 1]);
+                        for (; j < L; ++j) {
+                            int qb = base_to_2b(s[j]);
+                            if (__builtin_expect(qb < 0, 0)) { clean = false; break; }
+                            int rb = gseq[rpos + static_cast<int64_t>(j) * step] ^ rc_xor;
+                            if (__builtin_expect(qb != rb, 0)) {
+                                if (nmm >= 16) { clean = false; break; }
+                                mm_pos[nmm] = static_cast<uint16_t>(j);
+                                mm_qb[nmm] = static_cast<uint8_t>(qb);
+                                mm_rb[nmm] = static_cast<uint8_t>(rb);
+                                mm_pb[nmm] = static_cast<uint8_t>(pb);
+                                ++nmm;
+                            }
+                            pb = qb;
+                        }
                     }
                 }
                 bm_sage_fast[min_qb].encode(rc, clean ? 1 : 0, 5);
@@ -912,23 +1114,32 @@ struct RefPanGraphCodec {
             if (rpos >= 0 && rpos < gsz) __builtin_prefetch(gseq + rpos, 0, 1);
 
             if (!is_long && L > 0) {
-                int min_qb = 3;
-                int last_lowq = -1;
-                if (q) {
-                    for (uint32_t j = 0; j < L; ++j) {
-                        int qb4 = qual_bin4(q[j]);
-                        if (qb4 < min_qb) min_qb = qb4;
-                        if (qb4 <= 1) last_lowq = static_cast<int>(j);
-                    }
-                }
+                int min_qb = 3, last_lowq = -1;
+                scan_qual_summary_simd(q, L, min_qb, last_lowq);
                 if (__builtin_expect(bm_sage_fast[min_qb].decode(rd, 5) != 0, 1)) {
-                    // Bulk-copy read directly from reference (zero per-base range coding!)
+                    // Bulk-copy read directly from reference with 16-byte SSSE3 shuffle (zero per-base range coding!)
+                    uint32_t j = 0;
                     if (!st_rc) {
                         const uint8_t* gp = gseq + rpos;
-                        for (uint32_t j = 0; j < L; ++j) dst[j] = b2c(gp[j]);
+#ifdef __SSSE3__
+                        const __m128i lut_f = _mm_setr_epi8('A','C','G','T', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                        for (; j + 16 <= L; j += 16) {
+                            __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + j));
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j), _mm_shuffle_epi8(lut_f, hv));
+                        }
+#endif
+                        for (; j < L; ++j) dst[j] = b2c(gp[j]);
                     } else {
                         const uint8_t* gp = gseq + rpos;
-                        for (uint32_t j = 0; j < L; ++j) dst[j] = b2c(gp[-static_cast<int64_t>(j)] ^ 3u);
+#ifdef __SSSE3__
+                        const __m128i lut_r = _mm_setr_epi8('T','G','C','A', 0,0,0,0, 0,0,0,0, 0,0,0,0);
+                        const __m128i rev_s = _mm_setr_epi8(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+                        for (; j + 16 <= L; j += 16) {
+                            __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gp - static_cast<int64_t>(j) - 15));
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j), _mm_shuffle_epi8(lut_r, _mm_shuffle_epi8(hv, rev_s)));
+                        }
+#endif
+                        for (; j < L; ++j) dst[j] = b2c(gp[-static_cast<int64_t>(j)] ^ 3u);
                     }
                     if (!bm_sage_exact[min_qb].decode(rd, 5)) {
                         uint32_t prev_p = 0;

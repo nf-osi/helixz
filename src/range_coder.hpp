@@ -8,12 +8,13 @@
 namespace helixz {
 
 // ============================================================================
-// High-precision 32-bit Carry-Propagating Range Coder (LZMA / htscodecs style)
-// Exact probability resolution up to 16 bits, branch-light, zero distortion.
+// High-precision 48-bit Carry-Propagating Range Coder with 16-bit Word Renorm
+// Plain uint64_t low/range (no uint128_t!), 128 KB RECIP32 (fits in L2!),
+// 1-uop imulq reciprocal scaling, 2x fewer renormalizations, single-if renorm.
 // ============================================================================
-// Precomputed 32-bit floor reciprocals RECIP32[t] = floor(2^32 / t) for t in [0..32767].
-// Guarantees r = (uint64_t(range) * RECIP32[t]) >> 32 satisfies r * t <= range and r >= 1
-// whenever range >= (1 << 24) and t in [2..32767], replacing 25-cycle div with 3-cycle mul!
+// Precomputed 32-bit floor reciprocals RECIP32[t] = floor(2^32 / t) for t in [2..32767].
+// With 2^32 <= range < 2^48: r = ((range >> 16) * RECIP32[t]) >> 16 satisfies
+// r * t <= range and r >= 2^17 for all t in [1..32767] (single-if 16-bit renorm!).
 static inline const uint32_t* get_recip32() {
     static const struct RecipTable {
         uint32_t v[32768];
@@ -30,15 +31,17 @@ static inline const uint32_t* get_recip32() {
 
 class RangeEncoder {
 public:
-    static constexpr uint32_t TOP = 1u << 24;
+    static constexpr uint64_t TOP = 1ULL << 32;
+    static constexpr uint64_t LOW_MASK = (1ULL << 48) - 1ULL;
 
     std::vector<uint8_t> out;
     uint8_t* op = nullptr;
     uint8_t* op_end = nullptr;
-    uint64_t low = 0;
-    uint32_t range = 0xFFFFFFFFu;
-    uint8_t cache = 0;
-    uint64_t cache_size = 1;
+    uint64_t low = 0; // bottom 48 bits = window, bit 48 = carry
+    uint64_t range = LOW_MASK;
+    uint16_t cache = 0;
+    // Bit 63 marks the initial 1-byte cache word; cleared on first flush (zero hot-path branches!)
+    uint64_t cache_size = 0x8000000000000001ULL;
 
     explicit RangeEncoder(size_t reserve_bytes = 65536) {
         size_t cap = std::max<size_t>(reserve_bytes, 4096);
@@ -56,72 +59,81 @@ public:
     }
 
     inline void shift_low() {
-        uint32_t low_hi = static_cast<uint32_t>(low >> 32);
-        if (__builtin_expect(low_hi != 0 || static_cast<uint32_t>(low) < 0xFF000000u, 1)) {
-            uint8_t temp = cache;
+        uint32_t low_hi = static_cast<uint32_t>(low >> 48);
+        uint32_t top16 = static_cast<uint32_t>((low >> 32) & 0xFFFFu);
+        if (__builtin_expect(low_hi != 0 || top16 < 0xFFFFu, 1)) {
+            uint16_t temp = cache;
             if (__builtin_expect(cache_size == 1, 1)) {
-                if (__builtin_expect(op == op_end, 0)) grow(64);
-                *op++ = static_cast<uint8_t>(temp + low_hi);
-                cache_size = 0;
+                if (__builtin_expect(op + 2 > op_end, 0)) grow(64);
+                uint16_t be = __builtin_bswap16(static_cast<uint16_t>(temp + low_hi));
+                std::memcpy(op, &be, 2);
+                op += 2;
             } else {
-                size_t cs = static_cast<size_t>(cache_size);
-                if (__builtin_expect(static_cast<size_t>(op_end - op) < cs + 8, 0)) grow(cs + 64);
-                *op++ = static_cast<uint8_t>(temp + low_hi);
-                if (cs > 1) {
-                    std::memset(op, static_cast<uint8_t>(0xFF + low_hi), cs - 1);
-                    op += cs - 1;
+                bool is_init = (cache_size >> 63) != 0;
+                size_t cs = static_cast<size_t>(cache_size & 0x7FFFFFFFFFFFFFFFULL);
+                size_t bytes_need = (is_init ? 1u : 2u) + (cs - 1u) * 2u;
+                if (__builtin_expect(static_cast<size_t>(op_end - op) < bytes_need + 8, 0)) grow(bytes_need + 64);
+                if (is_init) {
+                    *op++ = static_cast<uint8_t>(low_hi);
+                } else {
+                    uint16_t be = __builtin_bswap16(static_cast<uint16_t>(temp + low_hi));
+                    std::memcpy(op, &be, 2);
+                    op += 2;
                 }
-                cache_size = 0;
+                if (cs > 1) {
+                    uint8_t fill = (low_hi != 0) ? 0x00u : 0xFFu;
+                    std::memset(op, fill, (cs - 1u) * 2u);
+                    op += (cs - 1u) * 2u;
+                }
             }
-            cache = static_cast<uint8_t>(static_cast<uint32_t>(low) >> 24);
+            cache = static_cast<uint16_t>(top16);
+            cache_size = 1;
+        } else {
+            ++cache_size;
         }
-        ++cache_size;
-        low = static_cast<uint64_t>(static_cast<uint32_t>(low) << 8);
+        low = (low & 0xFFFFFFFFULL) << 16;
     }
 
     inline void normalize() {
-        while (range < TOP) {
-            range <<= 8;
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
             shift_low();
         }
     }
 
     // Branchless binary bit coding with 12-bit probability prob = P(bit == 1) in [1..4095]
     inline void encode_bit(uint32_t prob, int bit) {
-        uint32_t bound = (range >> 12) * prob;
-        uint32_t mask = -static_cast<uint32_t>(bit);
+        uint64_t bound = (range >> 12) * prob;
+        uint64_t mask = -static_cast<uint64_t>(bit);
         low += bound & ~mask;
         range = (bound & mask) | ((range - bound) & ~mask);
         if (__builtin_expect(range < TOP, 0)) {
-            range <<= 8;
+            range <<= 16;
             shift_low();
         }
     }
 
     // Encode uniform bits (1..16 bits)
     inline void encode_direct(uint32_t val, int nbits) {
-        for (int i = nbits - 1; i >= 0; --i) {
-            range >>= 1;
-            uint32_t mask = -((val >> i) & 1u);
-            low += range & mask;
-            if (__builtin_expect(range < TOP, 0)) {
-                range <<= 8;
-                shift_low();
-            }
+        range >>= nbits;
+        low += range * static_cast<uint64_t>(val);
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
+            shift_low();
         }
     }
 
-    // Zero-division symbol encoding via precomputed 32-bit reciprocal table
+    // Zero-division symbol encoding via 128 KB RECIP32 table + single 1-uop imulq
     inline void encode_freq(uint32_t cum_low, uint32_t freq, uint32_t total) {
         if (__builtin_expect(total < 32768u, 1)) {
-            range = static_cast<uint32_t>((static_cast<uint64_t>(range) * get_recip32()[total]) >> 32);
+            range = ((range >> 16) * static_cast<uint64_t>(get_recip32()[total])) >> 16;
         } else {
             range /= total;
         }
         low += static_cast<uint64_t>(cum_low) * range;
         range *= freq;
-        while (__builtin_expect(range < TOP, 0)) {
-            range <<= 8;
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
             shift_low();
         }
     }
@@ -131,33 +143,36 @@ public:
         range >>= shift;
         low += static_cast<uint64_t>(cum_low) * range;
         range *= freq;
-        while (__builtin_expect(range < TOP, 0)) {
-            range <<= 8;
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
             shift_low();
         }
     }
 
     void finish() {
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 4; ++i) {
             shift_low();
         }
-        out.resize(static_cast<size_t>(op - out.data()));
+        size_t used = static_cast<size_t>(op - out.data());
+        while (used > 0 && out[used - 1] == 0) --used;
+        out.resize(used);
     }
 };
 
 class RangeDecoder {
 public:
-    static constexpr uint32_t TOP = 1u << 24;
+    static constexpr uint64_t TOP = 1ULL << 32;
+    static constexpr uint64_t LOW_MASK = (1ULL << 48) - 1ULL;
 
     const uint8_t* ptr = nullptr;
     const uint8_t* end = nullptr;
-    uint32_t range = 0xFFFFFFFFu;
-    uint32_t code = 0;
+    uint64_t range = LOW_MASK;
+    uint64_t code = 0;
 
     RangeDecoder(const uint8_t* data, size_t size) : ptr(data), end(data + size) {
-        // Skip leading 0 byte emitted by initial cache
+        // Skip leading 0 byte emitted by initial 1-byte cache
         (void)next_byte();
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             code = (code << 8) | next_byte();
         }
     }
@@ -166,46 +181,55 @@ public:
         return __builtin_expect(ptr < end, 1) ? *ptr++ : 0;
     }
 
+    inline uint16_t next_u16() {
+        if (__builtin_expect(ptr + 2 <= end, 1)) {
+            uint16_t v;
+            std::memcpy(&v, ptr, 2);
+            ptr += 2;
+            return __builtin_bswap16(v);
+        }
+        uint16_t hi = next_byte();
+        uint16_t lo = next_byte();
+        return static_cast<uint16_t>((hi << 8) | lo);
+    }
+
     inline void normalize() {
-        while (__builtin_expect(range < TOP, 0)) {
-            range <<= 8;
-            code = (code << 8) | next_byte();
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
+            code = (code << 16) | next_u16();
         }
     }
 
     inline int decode_bit(uint32_t prob) {
-        uint32_t bound = (range >> 12) * prob;
+        uint64_t bound = (range >> 12) * prob;
         int bit = (code < bound) ? 1 : 0;
-        uint32_t mask = -static_cast<uint32_t>(bit);
+        uint64_t mask = -static_cast<uint64_t>(bit);
         code -= bound & ~mask;
         range = (bound & mask) | ((range - bound) & ~mask);
         if (__builtin_expect(range < TOP, 0)) {
-            range <<= 8;
-            code = (code << 8) | next_byte();
+            range <<= 16;
+            code = (code << 16) | next_u16();
         }
         return bit;
     }
 
     inline uint32_t decode_direct(int nbits) {
-        uint32_t val = 0;
-        for (int i = 0; i < nbits; ++i) {
-            range >>= 1;
-            uint32_t ge = (code >= range) ? 1u : 0u;
-            uint32_t mask = -ge;
-            code -= range & mask;
-            val = (val << 1) | ge;
-            if (__builtin_expect(range < TOP, 0)) {
-                range <<= 8;
-                code = (code << 8) | next_byte();
-            }
+        range >>= nbits;
+        uint32_t val = static_cast<uint32_t>(code / range);
+        uint32_t lim = (1u << nbits) - 1u;
+        if (val > lim) val = lim;
+        code -= static_cast<uint64_t>(val) * range;
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
+            code = (code << 16) | next_u16();
         }
         return val;
     }
 
-    // Scale range by 1/total with ZERO hardware division (for direct multiply-compare decoding)
-    inline uint32_t scale_range(uint32_t total) {
+    // Scale range by 1/total with ZERO hardware division and ZERO 128-bit mulq
+    inline uint64_t scale_range(uint32_t total) {
         if (__builtin_expect(total < 32768u, 1)) {
-            range = static_cast<uint32_t>((static_cast<uint64_t>(range) * get_recip32()[total]) >> 32);
+            range = ((range >> 16) * static_cast<uint64_t>(get_recip32()[total])) >> 16;
         } else {
             range /= total;
         }
@@ -214,23 +238,24 @@ public:
 
     // Compute target = code / range assuming scale_range(total) was already called
     inline uint32_t get_freq_scaled(uint32_t total) const {
-        uint32_t r = range;
+        uint64_t r = range;
 #if defined(__FMA__) && defined(__x86_64__)
         __m128 vf = _mm_cvtsi64_ss(_mm_setzero_ps(), static_cast<int64_t>(r));
         __m128 x0 = _mm_rcp_ss(vf);
         __m128 x1 = _mm_mul_ss(x0, _mm_fnmadd_ss(vf, x0, _mm_set_ss(2.0f)));
         __m128 vc = _mm_cvtsi64_ss(_mm_setzero_ps(), static_cast<int64_t>(code));
         uint32_t f = static_cast<uint32_t>(_mm_cvttss_si32(_mm_mul_ss(vc, x1)));
+        if (__builtin_expect(f >= total, 0)) f = total - 1;
         uint64_t prod = static_cast<uint64_t>(f) * r;
         if (__builtin_expect(prod > code, 0)) {
             do { --f; prod -= r; } while (prod > code);
         } else {
-            while (__builtin_expect(prod + r <= code, 0)) { ++f; prod += r; }
+            while (__builtin_expect(prod + r <= code && f + 1 < total, 0)) { ++f; prod += r; }
         }
-        return (f < total) ? f : (total - 1);
+        return f;
 #else
-        uint32_t f = code / r;
-        return (f < total) ? f : (total - 1);
+        uint64_t f = code / r;
+        return (f < total) ? static_cast<uint32_t>(f) : (total - 1);
 #endif
     }
 
@@ -241,11 +266,11 @@ public:
     }
 
     inline void update_freq(uint32_t cum_low, uint32_t freq) {
-        code -= cum_low * range;
+        code -= static_cast<uint64_t>(cum_low) * range;
         range *= freq;
-        while (__builtin_expect(range < TOP, 0)) {
-            range <<= 8;
-            code = (code << 8) | next_byte();
+        if (__builtin_expect(range < TOP, 0)) {
+            range <<= 16;
+            code = (code << 16) | next_u16();
         }
     }
 };
@@ -303,19 +328,19 @@ struct Model4 {
 
     inline int decode(RangeDecoder& rc) {
         uint32_t f0 = freq[0], f1 = freq[1], f2 = freq[2], f3 = freq[3];
-        uint32_t r = rc.scale_range(f0 + f1 + f2 + f3);
-        uint32_t code = rc.code;
+        uint64_t r = rc.scale_range(f0 + f1 + f2 + f3);
+        uint64_t code = rc.code;
         int sym;
         uint32_t cum;
-        uint32_t c0 = f0 * r;
+        uint64_t c0 = f0 * r;
         if (code < c0) {
             sym = 0; cum = 0;
         } else {
-            uint32_t c1 = (f0 + f1) * r;
+            uint64_t c1 = (f0 + f1) * r;
             if (code < c1) {
                 sym = 1; cum = f0;
             } else {
-                uint32_t c2 = (f0 + f1 + f2) * r;
+                uint64_t c2 = (f0 + f1 + f2) * r;
                 if (code < c2) { sym = 2; cum = f0 + f1; }
                 else           { sym = 3; cum = f0 + f1 + f2; }
             }
@@ -354,8 +379,8 @@ struct Model3 {
 
     inline int decode(RangeDecoder& rc) {
         uint32_t f0 = freq[0], f1 = freq[1], f2 = freq[2];
-        uint32_t r = rc.scale_range(f0 + f1 + f2);
-        uint32_t code = rc.code;
+        uint64_t r = rc.scale_range(f0 + f1 + f2);
+        uint64_t code = rc.code;
         int sym;
         uint32_t cum;
         if (code < f0 * r) { sym = 0; cum = 0; }
