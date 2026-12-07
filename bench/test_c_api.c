@@ -39,6 +39,12 @@ int main(void) {
         assert(info.comp_bytes == comp_len);
         assert(info.num_reads > 0);
         assert(info.num_blocks >= 1);
+        assert((info.flags & HELIXZ_FLAG_HAS_SHA256_RAW) != 0);
+        assert((info.flags & HELIXZ_FLAG_HAS_SHA256_COMP) != 0);
+
+        /* Verify quick & full archival SHA-256 verification */
+        assert(helixz_verify_buffer(comp, comp_len, 1, 2) == HELIXZ_OK);
+        assert(helixz_verify_buffer(comp, comp_len, 0, 2) == HELIXZ_OK);
 
         uint8_t* dec = NULL;
         size_t dec_len = 0;
@@ -53,16 +59,22 @@ int main(void) {
         assert(rc == HELIXZ_OK && sl != NULL && sl_len > 0 && sl[0] == '@');
         helixz_free(sl);
 
-        /* Test 1-bit corruption triggers HELIXZ_ERR_CRC or HELIXZ_ERR_CORRUPT */
+        /* Test 1-bit payload corruption triggers HELIXZ_ERR_SHA256 on quick verify & decompress */
         comp[comp_len / 2] ^= 0x01;
+        assert(helixz_verify_buffer(comp, comp_len, 1, 2) == HELIXZ_ERR_SHA256);
         uint8_t* bad = NULL;
         size_t bad_len = 0;
         rc = helixz_decompress_buffer(comp, comp_len, &bad, &bad_len, 2);
-        assert(rc == HELIXZ_ERR_CRC || rc == HELIXZ_ERR_CORRUPT);
+        assert(rc == HELIXZ_ERR_SHA256 || rc == HELIXZ_ERR_CRC || rc == HELIXZ_ERR_CORRUPT);
         assert(bad == NULL);
+        comp[comp_len / 2] ^= 0x01; /* restore */
+
+        /* Test 1-bit footer tampering (flip bit in stored sha256_raw!) is caught by quick verify */
+        comp[comp_len - 50] ^= 0x01;
+        assert(helixz_verify_buffer(comp, comp_len, 1, 2) == HELIXZ_ERR_SHA256);
 
         helixz_free(comp);
-        printf("  PASS C99 API level -%d (%zu B -> %zu B, %llu reads, slice + CRC verified)\n",
+        printf("  PASS C99 API level -%d (%zu B -> %zu B, %llu reads, slice + CRC32 + SHA-256 verified)\n",
                lvl, raw_len, comp_len, (unsigned long long)info.num_reads);
     }
 

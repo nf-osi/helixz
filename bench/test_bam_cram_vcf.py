@@ -145,11 +145,14 @@ def test_bam_and_cram(tmp: str):
     assert sha256_bytes(sam_orig.stdout) == sha256_bytes(sam_rest_bam.stdout), "CRAM->hxz->BAM SAM mismatch!"
     print(f"  PASS CRAM -> .hxz ({os.path.getsize(hxz_from_cram)/1024:.1f} KB vs {os.path.getsize(first_cram)/1024:.1f} KB CRAM) -> CRAM & BAM (100% SAM SHA-256 exact!)")
 
-    # Multi-block BAM: info, t (CRC32 + 1-bit corruption), and O(1) slice --reads!
+    # Multi-block BAM: info (Raw & Arch SHA-256), t --quick, t, and O(1) slice --reads!
     hxz_mb = os.path.join(tmp, "bam_mb.hxz")
     run([BIN, "c", "-2", "-b", "2", "-r", REF_K12, first_bam, hxz_mb])
+    bam_raw_sha = sha256_gzip_content(first_bam)
     info_r, _ = run([BIN, "info", "-v", hxz_mb])
     assert b"Format:       BAM/CRAM" in info_r.stdout and b"Alignments:" in info_r.stdout
+    assert f"Raw SHA-256:  {bam_raw_sha}".encode() in info_r.stdout, "BAM info Raw SHA-256 mismatch!"
+    run([BIN, "t", "--quick", hxz_mb])  # Note: --quick verifies archive SHA-256 without even needing -r ref.fa!
     run([BIN, "t", "-r", REF_K12, hxz_mb])
 
     # 1-bit corruption check
@@ -157,6 +160,7 @@ def test_bam_and_cram(tmp: str):
     buf = bytearray(open(hxz_mb, "rb").read())
     buf[len(buf) // 2] ^= 0x01
     open(bad_bam_hxz, "wb").write(buf)
+    assert run([BIN, "t", "--quick", bad_bam_hxz], check=False)[0].returncode != 0
     res_bad, _ = run([BIN, "t", "-r", REF_K12, bad_bam_hxz], check=False)
     assert res_bad.returncode != 0, "Expected BAM `helixz t` to reject 1-bit corruption!"
 
@@ -345,11 +349,14 @@ def test_vcf(tmp: str):
             f"{r_sz/1e6/tc:4.1f}/{r_sz/1e6/td:4.1f}"
         )
 
-    # Multi-block VCF: stdin/stdout pipe, info, t (CRC32 + corruption), O(1) slice --reads (with header!)
+    # Multi-block VCF: stdin/stdout pipe, info (Raw & Arch SHA-256), t --quick, t, O(1) slice --reads (with header!)
     hxz_mb = os.path.join(tmp, "cohort_mb.hxz")
     run([BIN, "c", "-b", "2", cohort_vcf, hxz_mb])
+    cohort_sha = sha256_file(cohort_vcf)
     info_r, _ = run([BIN, "info", "-v", hxz_mb])
     assert b"Format:       VCF" in info_r.stdout and b"Variants:     10000" in info_r.stdout and b"Samples:      100" in info_r.stdout
+    assert f"Raw SHA-256:  {cohort_sha}".encode() in info_r.stdout, "VCF info Raw SHA-256 mismatch!"
+    run([BIN, "t", "--quick", hxz_mb])
     run([BIN, "t", hxz_mb])
 
     # Pipe stdin -> stdout -> stdin -> stdout on VCF
@@ -363,6 +370,7 @@ def test_vcf(tmp: str):
     buf = bytearray(open(hxz_mb, "rb").read())
     buf[len(buf) // 2] ^= 0x01
     open(bad_vcf_hxz, "wb").write(buf)
+    assert run([BIN, "t", "--quick", bad_vcf_hxz], check=False)[0].returncode != 0
     res_bad, _ = run([BIN, "t", bad_vcf_hxz], check=False)
     assert res_bad.returncode != 0, "Expected VCF `helixz t` to reject 1-bit corruption!"
 

@@ -41,6 +41,8 @@ int helixz_get_archive_info(
     info_out->comp_bytes = src_len;
     info_out->num_blocks = static_cast<uint32_t>(footer.blocks.size());
     info_out->flags = footer.flags;
+    if (footer.has_sha256_raw()) std::memcpy(info_out->sha256_raw, footer.sha256_raw, 32);
+    if (footer.has_sha256_comp()) std::memcpy(info_out->sha256_comp, footer.sha256_comp, 32);
     for (const auto& e : footer.blocks) {
         info_out->raw_bytes += e.raw_bytes;
         info_out->num_reads += e.num_reads;
@@ -82,6 +84,7 @@ int helixz_compress_buffer(
 
     ArchiveFooter footer;
     if (level == 0) footer.flags |= FFLAG_FAST0;
+    Sha256 sha_comp;
 
     auto ws = std::make_unique<WorkerScratch>();
     for (const auto& sl : slices) {
@@ -93,6 +96,8 @@ int helixz_compress_buffer(
         uint64_t comp_off = out.size() + 4;
         write_pod(out, bsz);
         out.insert(out.end(), cb.begin(), cb.end());
+        sha_comp.update(&bsz, sizeof(bsz));
+        sha_comp.update(cb.data(), bsz);
 
         FooterBlockEntry fe;
         fe.comp_off = comp_off;
@@ -103,6 +108,10 @@ int helixz_compress_buffer(
         fe.total_bases = st.total_bases;
         footer.blocks.push_back(fe);
     }
+
+    footer.flags |= FFLAG_HAS_SHA256_RAW;
+    Sha256::hash_buf(src, src_len, footer.sha256_raw);
+    footer.finalize_archive_sha256(sha_comp);
 
     std::vector<uint8_t> fbytes;
     footer.serialize_to(fbytes);
@@ -119,16 +128,25 @@ int helixz_compress_buffer(
 static int decompress_or_slice_impl(
     const uint8_t* src, size_t src_len,
     bool slice_active, uint64_t slice_start, uint64_t slice_end,
+    bool discard_out,
     uint8_t** dst_out, size_t* dst_len_out,
     int threads)
 {
-    if (!src || !dst_out || !dst_len_out || src_len < 8) return HELIXZ_ERR_INVALID_ARG;
+    if (!src || src_len < 8) return HELIXZ_ERR_INVALID_ARG;
+    if (!discard_out && (!dst_out || !dst_len_out)) return HELIXZ_ERR_INVALID_ARG;
     if (std::memcmp(src, ARCHIVE_MAGIC, 4) != 0) return HELIXZ_ERR_CORRUPT;
-    *dst_out = nullptr;
-    *dst_len_out = 0;
+    if (!discard_out) {
+        *dst_out = nullptr;
+        *dst_len_out = 0;
+    }
 
     int nthr = resolve_threads(threads);
     ArchiveFooter footer = ArchiveFooter::parse_from_buffer(src, src_len);
+
+    // Whole-archive cryptographic check before decompressing (when not slicing)
+    if (!slice_active && footer.valid && footer.has_sha256_comp()) {
+        if (!footer.verify_archive_sha256_buffer(src, src_len)) return HELIXZ_ERR_SHA256;
+    }
 
     struct Blk { size_t off; uint32_t sz; uint64_t read_off; uint32_t crc; uint32_t llo; uint32_t lhi; };
     std::vector<Blk> blks;
@@ -181,6 +199,8 @@ static int decompress_or_slice_impl(
     std::vector<uint8_t> out;
     auto ws = std::make_unique<WorkerScratch>();
     RawBuffer rb;
+    Sha256 sha_raw;
+    const bool check_sha_raw = (!slice_active && footer.valid && footer.has_sha256_raw());
     for (const auto& b : blks) {
         if (!decompress_block(src + b.off, b.sz, nthr, nullptr, 0, b.read_off, rb, *ws, b.llo, b.lhi)) {
             return HELIXZ_ERR_CORRUPT;
@@ -188,14 +208,22 @@ static int decompress_or_slice_impl(
         if (!slice_active && b.crc != 0) {
             if (crc32_buf(rb.data(), rb.size()) != b.crc) return HELIXZ_ERR_CRC;
         }
-        out.insert(out.end(), rb.data(), rb.data() + rb.size());
+        if (check_sha_raw) sha_raw.update(rb.data(), rb.size());
+        if (!discard_out) out.insert(out.end(), rb.data(), rb.data() + rb.size());
+    }
+    if (check_sha_raw) {
+        uint8_t got[32];
+        sha_raw.finalize(got);
+        if (!Sha256::equal(got, footer.sha256_raw)) return HELIXZ_ERR_SHA256;
     }
 
-    uint8_t* ret = static_cast<uint8_t*>(std::malloc(out.size() ? out.size() : 1));
-    if (!ret) return HELIXZ_ERR_NOMEM;
-    if (!out.empty()) std::memcpy(ret, out.data(), out.size());
-    *dst_out = ret;
-    *dst_len_out = out.size();
+    if (!discard_out) {
+        uint8_t* ret = static_cast<uint8_t*>(std::malloc(out.size() ? out.size() : 1));
+        if (!ret) return HELIXZ_ERR_NOMEM;
+        if (!out.empty()) std::memcpy(ret, out.data(), out.size());
+        *dst_out = ret;
+        *dst_len_out = out.size();
+    }
     return HELIXZ_OK;
 }
 
@@ -204,7 +232,21 @@ int helixz_decompress_buffer(
     uint8_t** dst_out, size_t* dst_len_out,
     int threads)
 {
-    return decompress_or_slice_impl(src, src_len, false, 0, UINT64_MAX, dst_out, dst_len_out, threads);
+    return decompress_or_slice_impl(src, src_len, false, 0, UINT64_MAX, false, dst_out, dst_len_out, threads);
+}
+
+int helixz_verify_buffer(
+    const uint8_t* src, size_t src_len,
+    int quick, int threads)
+{
+    if (!src || src_len < 8) return HELIXZ_ERR_INVALID_ARG;
+    if (std::memcmp(src, ARCHIVE_MAGIC, 4) != 0) return HELIXZ_ERR_CORRUPT;
+    if (quick) {
+        ArchiveFooter footer = ArchiveFooter::parse_from_buffer(src, src_len);
+        if (!footer.valid || !footer.has_sha256_comp()) return HELIXZ_ERR_CORRUPT;
+        return footer.verify_archive_sha256_buffer(src, src_len) ? HELIXZ_OK : HELIXZ_ERR_SHA256;
+    }
+    return decompress_or_slice_impl(src, src_len, false, 0, UINT64_MAX, true, nullptr, nullptr, threads);
 }
 
 int helixz_slice_buffer(
@@ -214,7 +256,7 @@ int helixz_slice_buffer(
     int threads)
 {
     if (read_start > read_end) return HELIXZ_ERR_INVALID_ARG;
-    return decompress_or_slice_impl(src, src_len, true, read_start, read_end, dst_out, dst_len_out, threads);
+    return decompress_or_slice_impl(src, src_len, true, read_start, read_end, false, dst_out, dst_len_out, threads);
 }
 
 } // extern "C"

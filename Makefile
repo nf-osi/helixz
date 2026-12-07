@@ -2,7 +2,7 @@ CXX := g++
 ARCH_FLAGS ?= -march=native
 CXXFLAGS := -O3 -std=c++20 $(ARCH_FLAGS) -flto=auto -Wall -Wextra -Wno-unused-variable -Wno-unused-but-set-variable -pthread
 LDLIBS := -lz
-HDRS := src/range_coder.hpp src/fastq_parser.hpp src/header_codec.hpp src/dna_codec.hpp src/qual_codec.hpp src/paq_qual_codec.hpp src/ref_dna_codec.hpp src/bio_lossy.hpp src/stream_io.hpp src/fast_codec.hpp src/vcf_codec.hpp src/bam_codec.hpp src/helixz_core.hpp
+HDRS := src/sha256.hpp src/range_coder.hpp src/fastq_parser.hpp src/header_codec.hpp src/dna_codec.hpp src/qual_codec.hpp src/paq_qual_codec.hpp src/ref_dna_codec.hpp src/bio_lossy.hpp src/stream_io.hpp src/fast_codec.hpp src/vcf_codec.hpp src/bam_codec.hpp src/helixz_core.hpp
 
 all: helixz
 

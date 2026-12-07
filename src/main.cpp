@@ -27,8 +27,8 @@ static void print_usage(const char* prog) {
               << "  " << prog << " c --pe [options] <R1.fq[.gz]> <R2.fq[.gz]> <out.hxz|->\n"
               << "  " << prog << " d [-r ref.fa|.hxi] [--reads START-END] [-t N] [-v] <in.hxz|-> <out.fq|.bam|.cram|.vcf[.gz]|->\n"
               << "  " << prog << " d --pe [-r ref.fa|.hxi] [-t N] [-v] <in.hxz|-> <R1_out.fq> <R2_out.fq>\n"
-              << "  " << prog << " t [-r ref.fa|.hxi] [-t N] <in.hxz|->                    Verify archive integrity (CRC32)\n"
-              << "  " << prog << " info [-v] <in.hxz>                                      Inspect archive metadata in O(1)\n"
+              << "  " << prog << " t [--quick] [-r ref.fa|.hxi] [-t N] <in.hxz|->          Verify integrity (SHA-256 + CRC32; --quick skips decode)\n"
+              << "  " << prog << " info [-v] <in.hxz>                                      Inspect metadata & SHA-256 digests in O(1)\n"
               << "  " << prog << " slice --reads START-END [-r ref] [-t N] <in.hxz> <out>  Extract 0-based record range [START,END)\n"
               << "  " << prog << " index [--minimizer] <ref.fa[,ref2.fa,...]> <out.hxi>    Build reusable binary reference index\n"
               << "\nLossless Options (100% SHA-256 byte-exact by default):\n"
@@ -427,6 +427,7 @@ int main(int argc, char** argv) {
     bool preset_bio = false;
     bool pe_mode = false;
     bool force_minimizer = false;
+    bool quick_verify = false;
     bool slice_active = false;
     uint64_t slice_start = 0, slice_end = UINT64_MAX;
 
@@ -462,6 +463,8 @@ int main(int argc, char** argv) {
             pe_mode = true;
         } else if (a == "--minimizer") {
             force_minimizer = true;
+        } else if (a == "--quick") {
+            quick_verify = true;
         } else if (a == "--reads" && i + 1 < argc) {
             if (!parse_reads_range(argv[++i], slice_start, slice_end)) {
                 std::cerr << "Error: invalid --reads range (expected START-END)\n";
@@ -582,12 +585,20 @@ int main(int argc, char** argv) {
             std::printf("Bases:        %llu\n", (unsigned long long)tot_bases);
         }
         std::printf("Flags:       ");
-        if ((footer.flags & ~(FFLAG_FMT_VCF | FFLAG_FMT_BAM)) == 0) std::printf(" lossless");
+        const uint32_t non_lossless_mask = ~(FFLAG_FMT_VCF | FFLAG_FMT_BAM | FFLAG_HAS_SHA256_RAW | FFLAG_HAS_SHA256_COMP);
+        if ((footer.flags & non_lossless_mask) == 0) std::printf(" lossless");
         if (footer.flags & FFLAG_FAST0) std::printf(" fast-0");
         if (footer.flags & FFLAG_PE_INTERLEAVED) std::printf(" paired-end");
         if (footer.flags & FFLAG_HAS_REF) std::printf(" reference");
         if (footer.flags & FFLAG_LOSSY_BIO) std::printf(" bio/reordered");
+        if (footer.has_sha256_raw() || footer.has_sha256_comp()) std::printf(" sha256");
         std::printf("\n");
+        if (footer.has_sha256_raw()) {
+            std::printf("Raw SHA-256:  %s\n", Sha256::hex(footer.sha256_raw).c_str());
+        }
+        if (footer.has_sha256_comp()) {
+            std::printf("Arch SHA-256: %s\n", Sha256::hex(footer.sha256_comp).c_str());
+        }
 
         if (verbose) {
             std::printf("\nBlock  Offset        CompBytes    RawBytes     Records     Bases/Samp   CRC32\n");
@@ -757,11 +768,18 @@ int main(int argc, char** argv) {
             footer.flags |= FFLAG_FAST0;
         }
 
+        const bool want_sha_raw = ((footer.flags & FFLAG_LOSSY_BIO) == 0);
+        Sha256 sha_raw, sha_comp;
+        std::future<void> sha_raw_fut;
+        bool sha_raw_async = false;
+
         auto emit_block = [&](const std::vector<uint8_t>& cb, const BlockStats& st) -> bool {
             uint32_t bsz = static_cast<uint32_t>(cb.size());
             if (!write_all_fp(fout, &bsz, sizeof(bsz)) || !write_all_fp(fout, cb.data(), bsz)) {
                 return false;
             }
+            sha_comp.update(&bsz, sizeof(bsz));
+            sha_comp.update(cb.data(), bsz);
             FooterBlockEntry fe;
             fe.comp_off = cur_off + 4;
             fe.comp_sz = bsz;
@@ -798,6 +816,9 @@ int main(int argc, char** argv) {
                 if (!out_is_stdout) std::fclose(fout);
                 return 1;
             }
+            if (want_sha_raw) {
+                sha_raw.update(bam_hdr.raw_bytes.data(), bam_hdr.raw_bytes.size());
+            }
 
             const size_t bam_blk_target = std::min<size_t>(block_size, 32 * 1024 * 1024);
             const int batch_cap = std::max(1, threads);
@@ -813,6 +834,7 @@ int main(int argc, char** argv) {
                     bool got = bam_r.read_records_chunk(bam_blk_target, chunk, bad_trunc);
                     if (bad_trunc) { io_ok = false; break; }
                     if (!got) break;
+                    if (want_sha_raw) sha_raw.update(chunk.data(), chunk.size());
                     raw_batch.push_back(std::move(chunk));
                 }
                 if (!io_ok) break;
@@ -901,6 +923,14 @@ int main(int argc, char** argv) {
         // ---------------------------------------------------------------------
         else if (fmt == InputFormat::VCF) {
             if (use_mmap) {
+                if (want_sha_raw) {
+                    if (threads > 1) {
+                        sha_raw_fut = std::async(std::launch::async, [&]() { sha_raw.update(mm.data, mm.size); });
+                        sha_raw_async = true;
+                    } else {
+                        sha_raw.update(mm.data, mm.size);
+                    }
+                }
                 // Split uncompressed VCF cleanly on '\n' boundaries (block 0 always past '#' header)
                 std::vector<std::pair<size_t, size_t>> slices;
                 size_t pos = 0;
@@ -955,6 +985,7 @@ int main(int argc, char** argv) {
                         std::vector<uint8_t> chunk;
                         if (!sr1.read_line_chunk(block_size, chunk, first)) break;
                         first = false;
+                        if (want_sha_raw) sha_raw.update(chunk.data(), chunk.size());
                         raw_batch.push_back(std::move(chunk));
                     }
                     if (raw_batch.empty()) break;
@@ -983,6 +1014,14 @@ int main(int argc, char** argv) {
         // Pipeline C: Native FASTQ Compression (100% existing high-speed path!)
         // ---------------------------------------------------------------------
         else if (use_mmap) {
+            if (want_sha_raw) {
+                if (threads > 1) {
+                    sha_raw_fut = std::async(std::launch::async, [&]() { sha_raw.update(mm.data, mm.size); });
+                    sha_raw_async = true;
+                } else {
+                    sha_raw.update(mm.data, mm.size);
+                }
+            }
             std::vector<std::pair<size_t, size_t>> slices;
             if (mm.size <= block_size) {
                 slices.emplace_back(0, mm.size);
@@ -1100,6 +1139,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (!got) break;
+                    if (want_sha_raw) sha_raw.update(chunk.data(), chunk.size());
                     raw_batch.push_back(std::move(chunk));
                 }
                 if (raw_batch.empty()) break;
@@ -1138,6 +1178,11 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (sha_raw_async) {
+            sha_raw_fut.get();
+            sha_raw_async = false;
+        }
+
         // Preserve empty 0-byte file support (1 empty block)
         if (io_ok && nblocks == 0) {
             BlockStats st{};
@@ -1152,6 +1197,11 @@ int main(int argc, char** argv) {
             io_ok = write_all_fp(fout, &zero_sentinel, sizeof(zero_sentinel));
         }
         if (io_ok) {
+            if (want_sha_raw) {
+                footer.flags |= FFLAG_HAS_SHA256_RAW;
+                sha_raw.finalize(footer.sha256_raw);
+            }
+            footer.finalize_archive_sha256(sha_comp);
             std::vector<uint8_t> fbytes;
             footer.serialize_to(fbytes);
             io_ok = write_all_fp(fout, fbytes.data(), fbytes.size());
@@ -1397,6 +1447,25 @@ int main(int argc, char** argv) {
             bool is_vcf_arch = (blk0_type == 5) || ((footer.flags & FFLAG_FMT_VCF) != 0);
             bool is_bam_arch = (blk0_type == 6) || ((footer.flags & FFLAG_FMT_BAM) != 0);
 
+            // Archival-grade cryptographic verification of compressed blocks + footer metadata
+            if (!slice_active && footer.valid && footer.has_sha256_comp()) {
+                if (!footer.verify_archive_sha256_buffer(mm.data, mm.size)) {
+                    std::cerr << "Error: SHA-256 archive integrity mismatch (archive is corrupted or tampered!)\n";
+                    return 1;
+                }
+                if (test_only && quick_verify) {
+                    const char* rec_lbl = is_vcf_arch ? "variants" : (is_bam_arch ? "alignments" : "reads");
+                    std::fprintf(stderr, "OK: %s (%u blocks, %llu %s, archive SHA-256 verified [quick]: %s)\n",
+                        in_path.c_str(), total_blks_all,
+                        (unsigned long long)total_reads_all, rec_lbl,
+                        Sha256::hex(footer.sha256_comp).c_str());
+                    return 0;
+                }
+            } else if (test_only && quick_verify) {
+                std::cerr << "Error: --quick requires an archive with SHA-256 metadata (run full 'helixz t' instead)\n";
+                return 1;
+            }
+
             BamHeaderInfo bam_hdr;
             if (is_bam_arch) {
                 if (!ensure_bam_ref()) return 1;
@@ -1432,6 +1501,8 @@ int main(int argc, char** argv) {
             bool ok = true;
             std::atomic<bool> crc_err{false};
             std::atomic<uint32_t> crc_bad_blk{0};
+            const bool verify_sha_raw = (!slice_active && footer.valid && footer.has_sha256_raw());
+            Sha256 sha_raw;
 
             auto decode_and_verify = [&](const BlkDesc& bd, int nthr, RawBuffer& out_buf, WorkerScratch& ws) -> bool {
                 const uint8_t* bp = mm.data + bd.off;
@@ -1460,6 +1531,7 @@ int main(int argc, char** argv) {
                 RawBuffer out_buf;
                 for (size_t i = 0; i < nrun; ++i) {
                     if (!decode_and_verify(blks[i], threads, out_buf, *ws)) { ok = false; break; }
+                    if (verify_sha_raw) sha_raw.update(out_buf.data(), out_buf.size());
                     if (!write_raw_bytes(out_buf.data(), out_buf.size())) { close_outputs(); return 1; }
                 }
             } else {
@@ -1488,6 +1560,7 @@ int main(int argc, char** argv) {
                             ++next_write;
                         }
                         cv_worker.notify_all();
+                        if (verify_sha_raw) sha_raw.update(buf.data(), buf.size());
                         if (!write_raw_bytes(buf.data(), buf.size())) {
                             std::lock_guard<std::mutex> lk(mtx);
                             write_err = true;
@@ -1554,16 +1627,38 @@ int main(int argc, char** argv) {
                 close_outputs();
                 return 1;
             }
+            if (verify_sha_raw) {
+                uint8_t got_raw[32];
+                sha_raw.finalize(got_raw);
+                if (!Sha256::equal(got_raw, footer.sha256_raw)) {
+                    std::cerr << "Error: SHA-256 raw payload integrity mismatch! expected="
+                              << Sha256::hex(footer.sha256_raw) << " got=" << Sha256::hex(got_raw) << "\n";
+                    close_outputs();
+                    return 1;
+                }
+            }
             if (!close_outputs()) {
                 std::cerr << "Error: failed flushing/closing output\n";
                 return 1;
             }
             if (test_only) {
                 const char* rec_lbl = is_vcf_arch ? "variants" : (is_bam_arch ? "alignments" : "reads");
-                std::fprintf(stderr, "OK: %s (%u blocks, %llu %s, %s)\n",
-                    in_path.c_str(), total_blks_all,
-                    (unsigned long long)total_reads_all, rec_lbl,
-                    footer.valid ? "CRC32 verified" : "decoded cleanly");
+                if (verify_sha_raw) {
+                    std::fprintf(stderr, "OK: %s (%u blocks, %llu %s, CRC32 + SHA-256 verified: %s)\n",
+                        in_path.c_str(), total_blks_all,
+                        (unsigned long long)total_reads_all, rec_lbl,
+                        Sha256::hex(footer.sha256_raw).c_str());
+                } else if (footer.valid && footer.has_sha256_comp()) {
+                    std::fprintf(stderr, "OK: %s (%u blocks, %llu %s, archive SHA-256 verified: %s)\n",
+                        in_path.c_str(), total_blks_all,
+                        (unsigned long long)total_reads_all, rec_lbl,
+                        Sha256::hex(footer.sha256_comp).c_str());
+                } else {
+                    std::fprintf(stderr, "OK: %s (%u blocks, %llu %s, %s)\n",
+                        in_path.c_str(), total_blks_all,
+                        (unsigned long long)total_reads_all, rec_lbl,
+                        footer.valid ? "CRC32 verified" : "decoded cleanly");
+                }
             }
             return 0;
         }
@@ -1585,11 +1680,13 @@ int main(int argc, char** argv) {
         }
 
         const bool streaming_eof = (hdr_nb == STREAMING_NBLOCKS);
+        const bool skip_decode_quick = (test_only && quick_verify);
         const uint32_t batch_cap = static_cast<uint32_t>(std::max(1, threads));
         std::vector<std::unique_ptr<WorkerScratch>> scratch(batch_cap);
         uint64_t cum_reads = 0;
         uint32_t done_blocks = 0;
         std::vector<uint32_t> computed_crcs;
+        Sha256 sha_comp, sha_raw;
         bool reached_end = false;
         bool format_initialized = false;
         bool is_vcf_arch = false, is_bam_arch = false;
@@ -1618,30 +1715,34 @@ int main(int argc, char** argv) {
                     close_outputs();
                     return 1;
                 }
+                sha_comp.update(&bsz, sizeof(bsz));
+                sha_comp.update(blk_data.data(), bsz);
                 if (!format_initialized) {
                     format_initialized = true;
                     uint8_t bt = bsz > 0 ? blk_data[0] : 0;
                     is_vcf_arch = (bt == 5);
                     is_bam_arch = (bt == 6);
-                    if (is_bam_arch) {
-                        if (!ensure_bam_ref() || !BamCodec::extract_bam_header_from_block(blk_data.data(), bsz, bam_hdr)) {
-                            std::cerr << "Error: failed initializing BAM stream decompression\n";
+                    if (!skip_decode_quick) {
+                        if (is_bam_arch) {
+                            if (!ensure_bam_ref() || !BamCodec::extract_bam_header_from_block(blk_data.data(), bsz, bam_hdr)) {
+                                std::cerr << "Error: failed initializing BAM stream decompression\n";
+                                if (!in_is_stdin) std::fclose(fin);
+                                return 1;
+                            }
+                        } else if (!is_vcf_arch) {
+                            if (!ensure_fastq_ref(false)) { if (!in_is_stdin) std::fclose(fin); return 1; }
+                        }
+                        if (!open_output_for_format(is_bam_arch, is_vcf_arch)) {
                             if (!in_is_stdin) std::fclose(fin);
+                            close_outputs();
                             return 1;
                         }
-                    } else if (!is_vcf_arch) {
-                        if (!ensure_fastq_ref(false)) { if (!in_is_stdin) std::fclose(fin); return 1; }
-                    }
-                    if (!open_output_for_format(is_bam_arch, is_vcf_arch)) {
-                        if (!in_is_stdin) std::fclose(fin);
-                        close_outputs();
-                        return 1;
                     }
                 }
                 uint32_t nr = peek_block_num_reads(blk_data.data(), bsz);
                 uint64_t r0 = cum_reads, r1 = cum_reads + nr;
                 cum_reads = r1;
-                bool keep = !slice_active || (r1 > slice_start && r0 < slice_end) || ((done_blocks + i) == 0 && (is_bam_arch || is_vcf_arch));
+                bool keep = !skip_decode_quick && (!slice_active || (r1 > slice_start && r0 < slice_end) || ((done_blocks + i) == 0 && (is_bam_arch || is_vcf_arch)));
                 uint32_t llo = (slice_active && slice_start > r0) ? static_cast<uint32_t>(slice_start - r0) : 0u;
                 uint32_t lhi = (slice_active && slice_end < r1) ? static_cast<uint32_t>(slice_end - r0) : UINT32_MAX;
 
@@ -1679,16 +1780,18 @@ int main(int argc, char** argv) {
                 }
             };
 
-            if (nb == 1 || threads == 1) {
-                for (size_t i = 0; i < nb; ++i) run_one(i, threads, *scratch[0]);
-            } else {
-                int sub_threads = std::max(1, threads / static_cast<int>(nb));
-                std::vector<std::future<void>> futs;
-                futs.reserve(nb);
-                for (size_t i = 0; i < nb; ++i) {
-                    futs.push_back(std::async(std::launch::async, [&, i]() { run_one(i, sub_threads, *scratch[i]); }));
+            if (!skip_decode_quick) {
+                if (nb == 1 || threads == 1) {
+                    for (size_t i = 0; i < nb; ++i) run_one(i, threads, *scratch[0]);
+                } else {
+                    int sub_threads = std::max(1, threads / static_cast<int>(nb));
+                    std::vector<std::future<void>> futs;
+                    futs.reserve(nb);
+                    for (size_t i = 0; i < nb; ++i) {
+                        futs.push_back(std::async(std::launch::async, [&, i]() { run_one(i, sub_threads, *scratch[i]); }));
+                    }
+                    for (auto& f : futs) f.get();
                 }
-                for (auto& f : futs) f.get();
             }
 
             if (!ok) {
@@ -1699,6 +1802,9 @@ int main(int argc, char** argv) {
             }
             for (size_t i = 0; i < nb; ++i) {
                 computed_crcs.push_back(crc_batch[i]);
+                if (!slice_active && !skip_decode_quick) {
+                    sha_raw.update(dec_batch[i].data(), dec_batch[i].size());
+                }
                 if (keep_batch[i] && !write_raw_bytes(dec_batch[i].data(), dec_batch[i].size())) {
                     if (!in_is_stdin) std::fclose(fin);
                     close_outputs();
@@ -1707,6 +1813,10 @@ int main(int argc, char** argv) {
             }
             done_blocks += static_cast<uint32_t>(nb);
         }
+
+        bool stream_sha_raw_ok = false;
+        bool stream_sha_comp_ok = false;
+        std::string stream_sha_hex;
 
         if (!slice_active) {
             std::vector<uint8_t> tail_buf;
@@ -1717,9 +1827,37 @@ int main(int argc, char** argv) {
                 tail_buf.insert(tail_buf.end(), tmp, tmp + got);
                 if (tail_buf.size() > 64 * 1024 * 1024) break;
             }
+            ArchiveFooter footer;
             if (!tail_buf.empty()) {
-                ArchiveFooter footer = ArchiveFooter::parse_from_buffer(tail_buf.data(), tail_buf.size());
-                if (footer.valid && footer.blocks.size() == computed_crcs.size()) {
+                footer = ArchiveFooter::parse_from_buffer(tail_buf.data(), tail_buf.size());
+            }
+            if (skip_decode_quick && (!footer.valid || !footer.has_sha256_comp())) {
+                std::cerr << "Error: --quick requires an archive with SHA-256 footer metadata\n";
+                if (!in_is_stdin) std::fclose(fin);
+                close_outputs();
+                return 1;
+            }
+            if (footer.valid) {
+                if (footer.blocks.size() != computed_crcs.size()) {
+                    std::cerr << "Error: block count mismatch between stream and HXZF footer!\n";
+                    if (!in_is_stdin) std::fclose(fin);
+                    close_outputs();
+                    return 1;
+                }
+                if (footer.has_sha256_comp()) {
+                    footer.update_archive_metadata_hash(sha_comp);
+                    uint8_t got_comp[32];
+                    sha_comp.finalize(got_comp);
+                    if (!Sha256::equal(got_comp, footer.sha256_comp)) {
+                        std::cerr << "Error: SHA-256 archive integrity mismatch on stream!\n";
+                        if (!in_is_stdin) std::fclose(fin);
+                        close_outputs();
+                        return 1;
+                    }
+                    stream_sha_comp_ok = true;
+                    stream_sha_hex = Sha256::hex(footer.sha256_comp);
+                }
+                if (!skip_decode_quick) {
                     for (size_t i = 0; i < footer.blocks.size(); ++i) {
                         if (footer.blocks[i].crc32_raw != 0 && footer.blocks[i].crc32_raw != computed_crcs[i]) {
                             std::cerr << "Error: CRC32 integrity mismatch in streamed block " << i << "!\n";
@@ -1727,6 +1865,18 @@ int main(int argc, char** argv) {
                             close_outputs();
                             return 1;
                         }
+                    }
+                    if (footer.has_sha256_raw()) {
+                        uint8_t got_raw[32];
+                        sha_raw.finalize(got_raw);
+                        if (!Sha256::equal(got_raw, footer.sha256_raw)) {
+                            std::cerr << "Error: SHA-256 raw payload integrity mismatch on stream!\n";
+                            if (!in_is_stdin) std::fclose(fin);
+                            close_outputs();
+                            return 1;
+                        }
+                        stream_sha_raw_ok = true;
+                        stream_sha_hex = Sha256::hex(footer.sha256_raw);
                     }
                 }
             }
@@ -1738,8 +1888,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (test_only) {
-            std::fprintf(stderr, "OK: %s (%u blocks, %llu records, CRC32 verified)\n",
-                in_path.c_str(), done_blocks, (unsigned long long)cum_reads);
+            if (skip_decode_quick) {
+                std::fprintf(stderr, "OK: %s (%u blocks, %llu records, archive SHA-256 verified [quick]: %s)\n",
+                    in_path.c_str(), done_blocks, (unsigned long long)cum_reads, stream_sha_hex.c_str());
+            } else if (stream_sha_raw_ok) {
+                std::fprintf(stderr, "OK: %s (%u blocks, %llu records, CRC32 + SHA-256 verified: %s)\n",
+                    in_path.c_str(), done_blocks, (unsigned long long)cum_reads, stream_sha_hex.c_str());
+            } else if (stream_sha_comp_ok) {
+                std::fprintf(stderr, "OK: %s (%u blocks, %llu records, archive SHA-256 verified: %s)\n",
+                    in_path.c_str(), done_blocks, (unsigned long long)cum_reads, stream_sha_hex.c_str());
+            } else {
+                std::fprintf(stderr, "OK: %s (%u blocks, %llu records, CRC32 verified)\n",
+                    in_path.c_str(), done_blocks, (unsigned long long)cum_reads);
+            }
         }
         return 0;
     }

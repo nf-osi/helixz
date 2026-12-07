@@ -1,6 +1,6 @@
 # HelixZ — Ultra-Fast Lossless & Biologically-Lossless Genomic Compressor (FASTQ, BAM, CRAM, VCF)
 
-**HelixZ** is a lightweight C++20 (`zlib`-only) unified genomic compressor for **FASTQ**, **BAM**, **CRAM**, and **VCF** inside a single seekable `HXZ1` + `HXZF` (per-block IEEE CRC32) archive container:
+**HelixZ** is a lightweight C++20 (`zlib`-only) unified genomic compressor for **FASTQ**, **BAM**, **CRAM**, and **VCF** inside a single seekable `HXZ1` + `HXZF` archive container with **archival-grade FIPS 180-4 SHA-256** + per-block IEEE CRC32 integrity:
 - **FASTQ**: All **19 sequencing platforms & formats** (Illumina GAIIx/HiSeq/NovaSeq/NovaSeq X/MiSeq/Phred+64, MGI/BGI DNBSEQ, Element AVITI Q50+, Ultima UG100, ONT Dorado v5/Direct RNA `ACGU`/1.5 MB ultra-long, PacBio HiFi/CLR/Iso-Seq, 10x scRNA, Bisulfite WGBS, lowercase/IUPAC, SOLiD colorspace, wrapped FASTQ).
 - **BAM & CRAM**: 100% SHA-256 bit-exact raw BAM stream preservation (`samtools quickcheck` verified) and exact SAM/alignment CRAM transcoding (`CRAM <-> .hxz <-> CRAM/BAM`), beating **CRAM 3.1 by 3%–28%** across Illumina, NovaSeq, PacBio HiFi, and ONT.
 - **VCF & `.vcf.gz`**: 100% SHA-256 byte-exact plain `.vcf` and native BGZF `.vcf.gz` input/output, with columnar `INFO`/`FORMAT` encoding and **Durbin PBWT** genotype compression beating both `bgzip` (`.vcf.gz`) and `BCF`.
@@ -22,9 +22,13 @@
    - Zero-division reciprocal-table 4-way interleaved static rANS (order-1 qualities, 2-part split-LCP headers) + 4-base/byte DNA packing with sparse varint exceptions across `ACGT`/`ACGU`/`acgt`/`0123`.
    - **231 MB/s compression** (**1.77× faster than `zstd -3 -T0`** and **40× faster than `gzip -6`**) while producing FASTQ archives **27.6% smaller than `zstd -3`** and **25.0% smaller than `gzip -6`** (100% SHA-256 byte-exact).
 
-4. **Pipeline-Native Streaming, Direct `.gz` Input, CRC32 Integrity & O(1) Random Access** ([stream_io.hpp](src/stream_io.hpp), [main.cpp](src/main.cpp)):
+4. **Archival-Grade SHA-256 Integrity, Streaming I/O & O(1) Random Access** ([sha256.hpp](src/sha256.hpp), [stream_io.hpp](src/stream_io.hpp), [main.cpp](src/main.cpp)):
+   - **Dual FIPS 180-4 SHA-256 + Per-Block CRC32 in `HXZF` Footer** (zero external crypto dependencies, optional x86-64 SHA-NI acceleration):
+     - **`Raw SHA-256`**: exact SHA-256 of the uncompressed input stream (matches `sha256sum` on plain FASTQ/VCF and `gzip -dc | sha256sum` on BAM), inspectable in O(1) via `helixz info` without decompressing!
+     - **`Arch SHA-256`**: cryptographic digest covering every compressed block frame + `HXZF` index metadata + `Raw SHA-256`, enabling zero-decompression bit-rot/tamper sweeps via `helixz t --quick` (even without `-r ref.fa`).
+     - Full `helixz t` and `helixz d` verify all three layers (`Arch SHA-256` + per-block `CRC32` + end-to-end `Raw SHA-256`).
    - True `stdin`/`stdout` (`-`) Unix piping (plain or gzipped `stdin`) plus transparent zero-subprocess `.fastq.gz` / `.vcf.gz` / `.bam` input auto-detection via `zlib`.
-   - **Seekable `HXZF` Footer Index + Per-Block IEEE `CRC32`**: enables O(1) metadata inspection (`helixz info`), full-archive CRC32 integrity verification (`helixz t`), and O(1) block-skipping record-range slicing (`helixz slice --reads START-END`) across FASTQ, BAM (preserving BAM header), and VCF (preserving `#` headers).
+   - O(1) block-skipping record-range slicing (`helixz slice --reads START-END`) across FASTQ, BAM (preserving BAM header), and VCF (preserving `#` headers).
 
 5. **Native Dual-File Paired-End FASTQ Mode (`--pe`)** ([main.cpp](src/main.cpp), [helixz_core.hpp](src/helixz_core.hpp)):
    - `helixz c --pe R1.fq[.gz] R2.fq[.gz] out.hxz` interleaves `(R1[i], R2[i])` pairs inside each block—automatically unlocking 1-bit R2 mate headers (Casava 1.8 `1:`→`2:` and `/1`→`/2`), cross-mate DNA overlap, and `-r` opposite-strand insert-size prediction—while `helixz d --pe` restores exact byte-identical `R1` and `R2`.
@@ -77,9 +81,10 @@ zcat reads.fastq.gz | ./helixz c -0 - - | ./helixz d - - > restored.fastq
 ./helixz c --pe -2 R1.fastq.gz R2.fastq.gz pair.hxz
 ./helixz d --pe pair.hxz R1_out.fastq R2_out.fastq
 
-# Archive metadata (O(1)), integrity verification (CRC32), & O(1) record-range slicing
-./helixz info -v output.hxz
-./helixz t output.hxz
+# Archive metadata & SHA-256 (O(1)), archival verification (SHA-256 + CRC32), & O(1) record-range slicing
+./helixz info -v output.hxz                     # O(1) metadata + Raw SHA-256 & Arch SHA-256
+./helixz t --quick output.hxz                   # Fast compressed-stream + footer SHA-256 sweep (no decode)
+./helixz t output.hxz                           # Full end-to-end verification (Arch SHA-256 + CRC32 + Raw SHA-256)
 ./helixz slice --reads 10000-20000 output.hxz subset.fastq
 
 # FASTQ Reference / Pangenome Mode (-r) & Reusable Binary Index (.hxi)

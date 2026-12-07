@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sha256.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -24,12 +26,14 @@ static constexpr char FOOTER_MAGIC[4]  = {'H', 'X', 'Z', 'F'};
 static constexpr uint32_t STREAMING_NBLOCKS = 0xFFFFFFFFu;
 
 // Footer flags bitmask
-static constexpr uint32_t FFLAG_PE_INTERLEAVED = 1u << 0;
-static constexpr uint32_t FFLAG_HAS_REF        = 1u << 1;
-static constexpr uint32_t FFLAG_LOSSY_BIO      = 1u << 2;
-static constexpr uint32_t FFLAG_FAST0          = 1u << 3;
-static constexpr uint32_t FFLAG_FMT_VCF        = 1u << 4;
-static constexpr uint32_t FFLAG_FMT_BAM        = 1u << 5;
+static constexpr uint32_t FFLAG_PE_INTERLEAVED  = 1u << 0;
+static constexpr uint32_t FFLAG_HAS_REF         = 1u << 1;
+static constexpr uint32_t FFLAG_LOSSY_BIO       = 1u << 2;
+static constexpr uint32_t FFLAG_FAST0           = 1u << 3;
+static constexpr uint32_t FFLAG_FMT_VCF         = 1u << 4;
+static constexpr uint32_t FFLAG_FMT_BAM         = 1u << 5;
+static constexpr uint32_t FFLAG_HAS_SHA256_RAW  = 1u << 6; // 32-byte FIPS 180-4 SHA-256 of uncompressed payload
+static constexpr uint32_t FFLAG_HAS_SHA256_COMP = 1u << 7; // 32-byte FIPS 180-4 SHA-256 of compressed blocks + footer metadata
 
 enum class InputFormat : uint8_t {
     FASTQ = 0,
@@ -107,12 +111,78 @@ struct FooterBlockEntry {
 struct ArchiveFooter {
     std::vector<FooterBlockEntry> blocks;
     uint32_t flags = 0;
+    uint8_t sha256_raw[32] = {};
+    uint8_t sha256_comp[32] = {};
+    size_t footer_bytes = 0; // total serialized footer bytes on disk (payload_sz + 8)
     bool valid = false;
+
+    bool has_sha256_raw() const { return (flags & FFLAG_HAS_SHA256_RAW) != 0; }
+    bool has_sha256_comp() const { return (flags & FFLAG_HAS_SHA256_COMP) != 0; }
+
+    // Hash all footer metadata (everything except sha256_comp itself) into sha_comp
+    // so sha256_comp cryptographically authenticates the ENTIRE archive (blocks + index + flags + sha256_raw).
+    void update_archive_metadata_hash(Sha256& s) const {
+        for (const auto& e : blocks) {
+            s.update(&e.comp_off, 8);
+            s.update(&e.comp_sz, 4);
+            s.update(&e.crc32_raw, 4);
+            s.update(&e.raw_bytes, 8);
+            s.update(&e.num_reads, 8);
+            s.update(&e.total_bases, 8);
+        }
+        if (has_sha256_raw()) s.update(sha256_raw, 32);
+        uint32_t nb = static_cast<uint32_t>(blocks.size());
+        s.update(&nb, 4);
+        s.update(&flags, 4);
+    }
+
+    // Finalize sha256_comp from a Sha256 that already ingested all (uint32_t bsz || block_payload) frames.
+    void finalize_archive_sha256(Sha256& sha_comp_stream) {
+        flags |= FFLAG_HAS_SHA256_COMP;
+        update_archive_metadata_hash(sha_comp_stream);
+        sha_comp_stream.finalize(sha256_comp);
+    }
+
+    // Verify whole-archive compressed stream + footer metadata cryptographic integrity in one pass (no decompression).
+    bool verify_archive_sha256_buffer(const uint8_t* data, size_t size) const {
+        if (!valid || !has_sha256_comp()) return false;
+        if (!data || size < 8 + footer_bytes) return false;
+        if (std::memcmp(data, ARCHIVE_MAGIC, 4) != 0) return false;
+        uint32_t hdr_nb = 0;
+        std::memcpy(&hdr_nb, data + 4, 4);
+        if (hdr_nb != STREAMING_NBLOCKS && hdr_nb != static_cast<uint32_t>(blocks.size())) return false;
+
+        const size_t body_end = size - footer_bytes;
+        size_t pos = 8;
+        Sha256 s;
+        for (const auto& e : blocks) {
+            if (pos + 4 > body_end) return false;
+            if (e.comp_off != pos + 4) return false;
+            uint32_t bsz = 0;
+            std::memcpy(&bsz, data + pos, 4);
+            if (bsz != e.comp_sz) return false;
+            if (pos + 4 + bsz > body_end) return false;
+            s.update(data + pos, 4 + static_cast<size_t>(bsz));
+            pos += 4 + static_cast<size_t>(bsz);
+        }
+        if (pos != body_end) {
+            // Piped archives have a 4-byte zero sentinel between last block and footer
+            if (!(hdr_nb == STREAMING_NBLOCKS && pos + 4 == body_end)) return false;
+            uint32_t sentinel = 1;
+            std::memcpy(&sentinel, data + pos, 4);
+            if (sentinel != 0) return false;
+        }
+        update_archive_metadata_hash(s);
+        uint8_t got[32];
+        s.finalize(got);
+        return Sha256::equal(got, sha256_comp);
+    }
 
     void serialize_to(std::vector<uint8_t>& out) const {
         out.clear();
         uint32_t nb = static_cast<uint32_t>(blocks.size());
-        size_t payload_sz = static_cast<size_t>(nb) * 40u + 8u;
+        size_t extra_sha = (has_sha256_raw() ? 32u : 0u) + (has_sha256_comp() ? 32u : 0u);
+        size_t payload_sz = static_cast<size_t>(nb) * 40u + extra_sha + 8u;
         out.reserve(payload_sz + 8u);
         auto app = [&](const void* p, size_t n) {
             const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -126,6 +196,8 @@ struct ArchiveFooter {
             app(&e.num_reads, 8);
             app(&e.total_bases, 8);
         }
+        if (has_sha256_raw()) app(sha256_raw, 32);
+        if (has_sha256_comp()) app(sha256_comp, 32);
         app(&nb, 4);
         app(&flags, 4);
         uint32_t ps32 = static_cast<uint32_t>(payload_sz);
@@ -144,8 +216,11 @@ struct ArchiveFooter {
         uint32_t nb = 0, fl = 0;
         std::memcpy(&nb, p + payload_sz - 8, 4);
         std::memcpy(&fl, p + payload_sz - 4, 4);
-        if (static_cast<uint64_t>(nb) * 40ULL + 8ULL != payload_sz) return f;
+        uint64_t extra_sha = ((fl & FFLAG_HAS_SHA256_RAW) ? 32ULL : 0ULL)
+                           + ((fl & FFLAG_HAS_SHA256_COMP) ? 32ULL : 0ULL);
+        if (static_cast<uint64_t>(nb) * 40ULL + extra_sha + 8ULL != payload_sz) return f;
         f.flags = fl;
+        f.footer_bytes = static_cast<size_t>(payload_sz) + 8u;
         f.blocks.resize(nb);
         for (uint32_t i = 0; i < nb; ++i) {
             auto& e = f.blocks[i];
@@ -156,6 +231,14 @@ struct ArchiveFooter {
             std::memcpy(&e.num_reads,   p + 24, 8);
             std::memcpy(&e.total_bases, p + 32, 8);
             p += 40;
+        }
+        if (fl & FFLAG_HAS_SHA256_RAW) {
+            std::memcpy(f.sha256_raw, p, 32);
+            p += 32;
+        }
+        if (fl & FFLAG_HAS_SHA256_COMP) {
+            std::memcpy(f.sha256_comp, p, 32);
+            p += 32;
         }
         f.valid = true;
         return f;

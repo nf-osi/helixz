@@ -157,26 +157,59 @@ def test_streaming_and_gzip(tmp: str):
 
 
 def test_integrity_info_slice(tmp: str):
-    print("\n=== 3. Integrity (`t` + CRC32), Metadata (`info`), & O(1) `slice` ===")
+    print("\n=== 3. Integrity (`t` + SHA-256 + CRC32), Metadata (`info`), & O(1) `slice` ===")
     hxz_mb = os.path.join(tmp, "multiblock.hxz")
     run([BIN, "c", "-2", "-b", "1", ECOLI_FQ, hxz_mb])
+    orig_sha = sha256_file(ECOLI_FQ)
 
     info_r, _ = run([BIN, "info", "-v", hxz_mb])
     assert b"HXZF" in info_r.stdout and b"Reads:" in info_r.stdout
-    run([BIN, "t", hxz_mb])
-    print("  PASS info -v & t on multi-block archive")
+    assert f"Raw SHA-256:  {orig_sha}".encode() in info_r.stdout, "info Raw SHA-256 mismatch vs sha256sum!"
+    assert b"Arch SHA-256: " in info_r.stdout, "info missing Arch SHA-256!"
 
-    # Corrupt 1 byte inside compressed block 1 and verify BOTH `t` and `d` catch it!
+    # Full cryptographic test (Arch SHA-256 + per-block CRC32 + Raw SHA-256) and --quick mode
+    res_tq, _ = run([BIN, "t", "--quick", hxz_mb])
+    assert b"archive SHA-256 verified [quick]" in res_tq.stderr
+    res_tf, _ = run([BIN, "t", hxz_mb])
+    assert f"CRC32 + SHA-256 verified: {orig_sha}".encode() in res_tf.stderr
+
+    # Streaming stdin `t` and `t --quick`
+    arch_bytes = open(hxz_mb, "rb").read()
+    res_sq, _ = run([BIN, "t", "--quick", "-"], input_bytes=arch_bytes)
+    assert b"archive SHA-256 verified [quick]" in res_sq.stderr
+    res_sf, _ = run([BIN, "t", "-"], input_bytes=arch_bytes)
+    assert f"CRC32 + SHA-256 verified: {orig_sha}".encode() in res_sf.stderr
+    print(f"  PASS info Raw/Arch SHA-256 == sha256sum ({orig_sha[:16]}...), `t`, `t --quick`, & stdin `t`")
+
+    # 1-bit flip in compressed payload -> caught by `t --quick`, `t`, `d`, AND stdin `t`!
     corrupt_p = os.path.join(tmp, "corrupt.hxz")
-    buf = bytearray(open(hxz_mb, "rb").read())
+    buf = bytearray(arch_bytes)
     buf[len(buf) // 2] ^= 0x01
     with open(corrupt_p, "wb") as f:
         f.write(buf)
-    res_t, _ = run([BIN, "t", corrupt_p], check=False)
-    assert res_t.returncode != 0, "Expected `helixz t` to FAIL on corrupted archive!"
-    res_d, _ = run([BIN, "d", corrupt_p, os.path.join(tmp, "corrupt.fq")], check=False)
-    assert res_d.returncode != 0, "Expected `helixz d` to FAIL on corrupted archive!"
-    print("  PASS 1-bit corruption detected by BOTH `helixz t` and `helixz d`")
+    assert run([BIN, "t", "--quick", corrupt_p], check=False)[0].returncode != 0
+    assert run([BIN, "t", corrupt_p], check=False)[0].returncode != 0
+    assert run([BIN, "d", corrupt_p, os.path.join(tmp, "corrupt.fq")], check=False)[0].returncode != 0
+    assert run([BIN, "t", "--quick", "-"], input_bytes=bytes(buf), check=False)[0].returncode != 0
+
+    # 1-bit flip inside HXZF footer metadata (stored sha256_raw) -> caught by `t --quick` and `t`!
+    tamper_p = os.path.join(tmp, "tamper_footer.hxz")
+    fbuf = bytearray(arch_bytes)
+    fbuf[len(fbuf) - 55] ^= 0x01
+    with open(tamper_p, "wb") as f:
+        f.write(fbuf)
+    assert run([BIN, "t", "--quick", tamper_p], check=False)[0].returncode != 0
+    assert run([BIN, "t", tamper_p], check=False)[0].returncode != 0
+    print("  PASS 1-bit payload & footer tampering rejected by `t --quick`, `t`, `d`, and stdin `t`")
+
+    # --bio archive: has Arch SHA-256 (no Raw SHA-256), passes `t --quick` & `t`, rejects tampering!
+    bio_p = os.path.join(tmp, "bio_check.hxz")
+    run([BIN, "c", "-2", "--bio", ECOLI_FQ, bio_p])
+    bio_info, _ = run([BIN, "info", bio_p])
+    assert b"Arch SHA-256: " in bio_info.stdout and b"Raw SHA-256:" not in bio_info.stdout
+    run([BIN, "t", "--quick", bio_p])
+    run([BIN, "t", bio_p])
+    print("  PASS --bio archive Arch SHA-256 verified by `t --quick` and `t`")
 
     # Random-access slicing across multi-block boundaries (both -2 and -0!)
     recs = parse_fastq_records(ECOLI_FQ)
