@@ -1,5 +1,10 @@
 # HelixZ — Ultra-Fast Lossless & Biologically-Lossless Genomic Compressor (FASTQ, BAM, CRAM, VCF)
 
+> [!WARNING]
+> **Experimental software.** HelixZ is an experimental research project, built largely with an AI coding agent (Google Antigravity). It has not been independently reviewed, validated, or tested in production. The archive format may change between versions without backward compatibility. Benchmarks below are self-reported on small test datasets and have not been independently reproduced.
+>
+> **Do not use HelixZ as the only copy of any data.** Always keep the original files and verify round-trip integrity before deleting anything. Provided as-is, with no warranty of any kind.
+
 **HelixZ** is a lightweight C++20 (`zlib`-only) unified genomic compressor for **FASTQ**, **BAM**, **CRAM**, and **VCF** inside a single seekable `HXZ1` + `HXZF` archive container with **archival-grade FIPS 180-4 SHA-256** + per-block IEEE CRC32 integrity:
 - **FASTQ**: All **19 sequencing platforms & formats** (Illumina GAIIx/HiSeq/NovaSeq/NovaSeq X/MiSeq/Phred+64, MGI/BGI DNBSEQ, Element AVITI Q50+, Ultima UG100, ONT Dorado v5/Direct RNA `ACGU`/1.5 MB ultra-long, PacBio HiFi/CLR/Iso-Seq, 10x scRNA, Bisulfite WGBS, lowercase/IUPAC, SOLiD colorspace, wrapped FASTQ).
 - **BAM & CRAM**: 100% SHA-256 bit-exact raw BAM stream preservation (`samtools quickcheck` verified) and exact SAM/alignment CRAM transcoding (`CRAM <-> .hxz <-> CRAM/BAM`), beating **CRAM 3.1 by 3%–28%** across Illumina, NovaSeq, PacBio HiFi, and ONT.
