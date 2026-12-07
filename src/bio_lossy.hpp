@@ -48,7 +48,7 @@ struct AdaptiveQualBins {
                 if (c > max_q) max_q = c;
             }
         }
-        phred_off = (min_q >= 59 && max_q <= 126) ? 64 : 33;
+        phred_off = (min_q >= 59 && max_q >= 76 && max_q <= 106) ? 64 : 33;
 
         auto bin_mean = [&](int q_lo, int q_hi, int fallback_q) -> uint8_t {
             double wsum = 0.0;

@@ -119,7 +119,7 @@ struct PaqQualCodec {
             case 'A': case 'a': return 0;
             case 'C': case 'c': return 1;
             case 'G': case 'g': return 2;
-            case 'T': case 't': return 3;
+            case 'T': case 't': case 'U': case 'u': return 3;
             default: return 0;
         }
     }
@@ -373,7 +373,7 @@ struct PaqQualCodec {
                 sc.q3_q = q3 >> (q_shift + 1);
                 sc.d1_q = qdelta_bin(d1);
                 sc.d2_q = qdelta_bin(d2);
-                sc.pb = std::min<int>(15, (j * 16) / std::max<uint32_t>(1, L));
+                sc.pb = std::min<int>(15, static_cast<int>((static_cast<uint64_t>(j) * 16ULL) / std::max<uint32_t>(1, L)));
                 sc.pb8 = sc.pb >> 1;
                 sc.rl_bin = (run_len == 0) ? 0 : (run_len < 3 ? 1 : (run_len < 7 ? 2 : (run_len < 16 ? 3 : (run_len < 40 ? 4 : 5))));
                 sc.ew_bin = std::min(7, ewma >> (q_shift + 2));
@@ -545,7 +545,7 @@ struct PaqQualCodec {
                 sc.q3_q = q3 >> (q_shift + 1);
                 sc.d1_q = qdelta_bin(d1);
                 sc.d2_q = qdelta_bin(d2);
-                sc.pb = std::min<int>(15, (j * 16) / std::max<uint32_t>(1, L));
+                sc.pb = std::min<int>(15, static_cast<int>((static_cast<uint64_t>(j) * 16ULL) / std::max<uint32_t>(1, L)));
                 sc.pb8 = sc.pb >> 1;
                 sc.rl_bin = (run_len == 0) ? 0 : (run_len < 3 ? 1 : (run_len < 7 ? 2 : (run_len < 16 ? 3 : (run_len < 40 ? 4 : 5))));
                 sc.ew_bin = std::min(7, ewma >> (q_shift + 2));

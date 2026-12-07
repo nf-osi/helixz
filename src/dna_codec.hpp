@@ -105,6 +105,7 @@ struct DnaCodec {
     uint32_t kt_scale[5][260]{};
 
     BitModel is_ext_bm[2];
+    BitModel is_lower_bm[2];
     BitTreeModel<8> ext_byte_model;
     BitModel is_N_bm[16];
 
@@ -113,6 +114,65 @@ struct DnaCodec {
     BitModel anchor_match_bm[64];
     Model3 sub_model[16];
     Model3 err_type_model[4];
+
+    static inline bool is_lower_acgt(uint8_t c) {
+        return c == 'a' || c == 'c' || c == 'g' || c == 't';
+    }
+
+    // Self-inverse bijective involution LUT for primary 4-symbol + N sequencing alphabets:
+    //   0 = standard DNA (A,C,G,T,N)
+    //   1 = Direct RNA   (A,C,G,U,N)
+    //   2 = lowercase DNA (a,c,g,t,n)
+    //   3 = lowercase RNA (a,c,g,u,n)
+    //   4 = SOLiD colorspace (0,1,2,3,.)
+    static inline std::array<uint8_t, 256> make_alpha_lut(uint8_t mode) {
+        std::array<uint8_t, 256> lut{};
+        for (int i = 0; i < 256; ++i) lut[i] = static_cast<uint8_t>(i);
+        auto swp = [&](uint8_t a, uint8_t b) { lut[a] = b; lut[b] = a; };
+        if (mode == 1) {
+            swp('T', 'U');
+        } else if (mode == 2) {
+            swp('A', 'a'); swp('C', 'c'); swp('G', 'g'); swp('T', 't'); swp('N', 'n');
+        } else if (mode == 3) {
+            swp('A', 'a'); swp('C', 'c'); swp('G', 'g'); swp('T', 'u'); swp('N', 'n');
+        } else if (mode == 4) {
+            swp('A', '0'); swp('C', '1'); swp('G', '2'); swp('T', '3'); swp('N', '.');
+        }
+        return lut;
+    }
+
+    static inline uint8_t detect_alpha_mode(const uint8_t* raw_data, const std::vector<FastqRecordView>& records) {
+        uint64_t cnt_u_dna = 0, cnt_u_rna = 0, cnt_l_dna = 0, cnt_l_rna = 0, cnt_cs = 0;
+        uint64_t cnt_T = 0, cnt_U = 0, cnt_t = 0, cnt_u = 0;
+        uint64_t sampled = 0;
+        for (const auto& rec : records) {
+            const uint8_t* s = raw_data + rec.seq.off;
+            uint32_t n = rec.seq.len;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint8_t c = s[i];
+                switch (c) {
+                    case 'A': case 'C': case 'G': ++cnt_u_dna; ++cnt_u_rna; break;
+                    case 'T': ++cnt_u_dna; ++cnt_T; break;
+                    case 'U': ++cnt_u_rna; ++cnt_U; break;
+                    case 'a': case 'c': case 'g': ++cnt_l_dna; ++cnt_l_rna; break;
+                    case 't': ++cnt_l_dna; ++cnt_t; break;
+                    case 'u': ++cnt_l_rna; ++cnt_u; break;
+                    case '0': case '1': case '2': case '3': ++cnt_cs; break;
+                    default: break;
+                }
+                if (++sampled >= 65536) break;
+            }
+            if (sampled >= 65536) break;
+        }
+        if (sampled == 0) return 0;
+        uint64_t best = cnt_u_dna;
+        uint8_t mode = 0;
+        if (cnt_U > cnt_T && cnt_u_rna > best) { best = cnt_u_rna; mode = 1; }
+        if (cnt_l_dna > best && cnt_t >= cnt_u) { best = cnt_l_dna; mode = 2; }
+        if (cnt_l_rna > best && cnt_u > cnt_t)  { best = cnt_l_rna; mode = 3; }
+        if (cnt_cs > best)                      { best = cnt_cs;    mode = 4; }
+        return mode;
+    }
 
     DnaCodec()
         : o5(1u << 10),
@@ -156,6 +216,7 @@ struct DnaCodec {
             std::fill(o5.begin(), o5.end(), Count4{});
             std::fill(o8.begin(), o8.end(), Count4{});
             for (auto& m : is_ext_bm) m = BitModel{};
+            for (auto& m : is_lower_bm) m = BitModel{};
             ext_byte_model = BitTreeModel<8>{};
             for (auto& m : is_N_bm) m = BitModel{};
             for (auto& m : use_anchor_bm) m = BitModel{};
@@ -600,7 +661,14 @@ struct DnaCodec {
 
             code_buf.resize(rlen);
             uint8_t* codes = code_buf.data();
-            for (uint32_t i = 0; i < rlen; ++i) codes[i] = BASE_TO_CODE[seq[i]];
+            if constexpr (HAS_EXT) {
+                for (uint32_t i = 0; i < rlen; ++i) {
+                    uint8_t ch = seq[i];
+                    codes[i] = is_lower_acgt(ch) ? BASE_TO_CODE[ch - 32u] : BASE_TO_CODE[ch];
+                }
+            } else {
+                for (uint32_t i = 0; i < rlen; ++i) codes[i] = BASE_TO_CODE[seq[i]];
+            }
 
             uint32_t fwd_kmer = 0;
             uint32_t rc_kmer = 0;
@@ -608,6 +676,7 @@ struct DnaCodec {
             uint32_t ctx_bases = 0;
             int prev_was_N = 0;
             int prev_was_ext = 0;
+            int prev_lower = 0;
 
             // Shadow look-ahead k-mer state for PF_DIST-ahead prefetching!
             uint32_t pf_fwd = 0;
@@ -700,6 +769,12 @@ struct DnaCodec {
                         valid_k = 0; active = false; cur_h_valid = false;
                         continue;
                     }
+                }
+
+                if constexpr (HAS_EXT) {
+                    int is_lo = (seq[p] >= 'a') ? 1 : 0;
+                    is_lower_bm[prev_lower].encode(rc, is_lo, 5);
+                    prev_lower = is_lo;
                 }
 
                 if (active) {
@@ -963,6 +1038,7 @@ struct DnaCodec {
             uint32_t ctx_bases = 0;
             int prev_was_N = 0;
             int prev_was_ext = 0;
+            int prev_lower = 0;
 
             bool active = false;
             int64_t ref_pos = 0;
@@ -1008,6 +1084,12 @@ struct DnaCodec {
                         valid_k = 0; active = false; cur_h_valid = false;
                         continue;
                     }
+                }
+
+                int is_lo = 0;
+                if constexpr (HAS_EXT) {
+                    is_lo = is_lower_bm[prev_lower].decode(rc, 5);
+                    prev_lower = is_lo;
                 }
 
                 if (active) {
@@ -1134,7 +1216,11 @@ struct DnaCodec {
                     }
                 }
 
-                out_ptr[g_base] = CODE_TO_BASE[code];
+                if constexpr (HAS_EXT) {
+                    out_ptr[g_base] = is_lo ? static_cast<uint8_t>(CODE_TO_BASE[code] + 32u) : CODE_TO_BASE[code];
+                } else {
+                    out_ptr[g_base] = CODE_TO_BASE[code];
+                }
                 hptr[hlen++] = code;
                 ctx_bases = new_ctx;
                 fwd_kmer = new_fwd;
@@ -2292,10 +2378,35 @@ struct DnaCodec {
         std::vector<uint8_t>& out_mismatch_flags,
         bool fast_mode = false)
     {
+        uint8_t alpha_mode = detect_alpha_mode(raw_data, records);
+        std::vector<uint8_t> norm_buf;
+        std::vector<FastqRecordView> norm_recs;
+        const uint8_t* enc_data = raw_data;
+        const std::vector<FastqRecordView>* enc_recs = &records;
+
+        if (alpha_mode != 0) {
+            auto lut = make_alpha_lut(alpha_mode);
+            norm_buf.resize(total_bases);
+            norm_recs.resize(records.size());
+            uint64_t off = 0;
+            uint8_t* dst = norm_buf.data();
+            for (size_t i = 0; i < records.size(); ++i) {
+                const auto& r = records[i];
+                uint32_t n = r.seq.len;
+                const uint8_t* src = raw_data + r.seq.off;
+                norm_recs[i] = r;
+                norm_recs[i].seq.off = off;
+                for (uint32_t j = 0; j < n; ++j) dst[off + j] = lut[src[j]];
+                off += n;
+            }
+            enc_data = norm_buf.data();
+            enc_recs = &norm_recs;
+        }
+
         bool has_N = false;
         bool has_ext = false;
-        for (const auto& rec : records) {
-            const uint8_t* s = raw_data + rec.seq.off;
+        for (const auto& rec : *enc_recs) {
+            const uint8_t* s = enc_data + rec.seq.off;
             uint32_t n = rec.seq.len;
             for (uint32_t i = 0; i < n; ++i) {
                 uint8_t c = BASE_TO_CODE[s[i]];
@@ -2304,27 +2415,28 @@ struct DnaCodec {
             }
             if (has_ext && has_N) break;
         }
-        bool rc_sym = detect_double_stranded(raw_data, records);
+        // Colorspace (mode 4) is non-Watson-Crick -> disable RC symmetry
+        bool rc_sym = (alpha_mode == 4) ? false : detect_double_stranded(enc_data, *enc_recs);
         out_dna_flags = (has_N ? 1u : 0u) | (has_ext ? 2u : 0u) | (rc_sym ? 4u : 0u) | (fast_mode ? 8u : 0u);
 
-        uint64_t avg_len = records.empty() ? 0 : (total_bases / records.size());
+        uint64_t avg_len = enc_recs->empty() ? 0 : (total_bases / enc_recs->size());
         uint32_t sample_mask = fast_mode ? ((avg_len >= 300) ? 3u : 1u)
                                          : ((avg_len >= 300) ? 1u : 0u);
         bool use_o11 = false;
         init_tables(total_bases, sample_mask, use_o11, fast_mode);
         out_mismatch_flags.clear();
 
-        if (has_ext || records.size() < 16 || total_bases < 500000) {
+        if (has_ext || enc_recs->size() < 16 || total_bases < 500000) {
             RangeEncoder rc(total_bases / 4 + 4096);
             auto dispatch1 = [&](auto has_n_tag, auto has_ext_tag) {
                 constexpr bool HN = decltype(has_n_tag)::value;
                 constexpr bool HE = decltype(has_ext_tag)::value;
                 if (use_o11) {
-                    if (rc_sym) encode_block_impl<HN, HE, true, true>(rc, raw_data, records, total_bases, sample_mask);
-                    else        encode_block_impl<HN, HE, true, false>(rc, raw_data, records, total_bases, sample_mask);
+                    if (rc_sym) encode_block_impl<HN, HE, true, true>(rc, enc_data, *enc_recs, total_bases, sample_mask);
+                    else        encode_block_impl<HN, HE, true, false>(rc, enc_data, *enc_recs, total_bases, sample_mask);
                 } else {
-                    if (rc_sym) encode_block_impl<HN, HE, false, true>(rc, raw_data, records, total_bases, sample_mask);
-                    else        encode_block_impl<HN, HE, false, false>(rc, raw_data, records, total_bases, sample_mask);
+                    if (rc_sym) encode_block_impl<HN, HE, false, true>(rc, enc_data, *enc_recs, total_bases, sample_mask);
+                    else        encode_block_impl<HN, HE, false, false>(rc, enc_data, *enc_recs, total_bases, sample_mask);
                 }
             };
             if (!has_ext) {
@@ -2337,7 +2449,7 @@ struct DnaCodec {
             rc.finish();
             out_buf.clear();
             out_buf.reserve(1 + rc.out.size());
-            out_buf.push_back(1); // 1 stream
+            out_buf.push_back(static_cast<uint8_t>((alpha_mode << 4) | 1u));
             out_buf.insert(out_buf.end(), rc.out.begin(), rc.out.end());
             return;
         }
@@ -2351,11 +2463,11 @@ struct DnaCodec {
             constexpr bool HN = decltype(has_n_tag)::value;
             constexpr bool HE = decltype(has_ext_tag)::value;
             if (use_o11) {
-                if (rc_sym) encode_block_interleaved<LANES, HN, HE, true, true>(rcs, raw_data, records, total_bases, sample_mask);
-                else        encode_block_interleaved<LANES, HN, HE, true, false>(rcs, raw_data, records, total_bases, sample_mask);
+                if (rc_sym) encode_block_interleaved<LANES, HN, HE, true, true>(rcs, enc_data, *enc_recs, total_bases, sample_mask);
+                else        encode_block_interleaved<LANES, HN, HE, true, false>(rcs, enc_data, *enc_recs, total_bases, sample_mask);
             } else {
-                if (rc_sym) encode_block_interleaved<LANES, HN, HE, false, true>(rcs, raw_data, records, total_bases, sample_mask);
-                else        encode_block_interleaved<LANES, HN, HE, false, false>(rcs, raw_data, records, total_bases, sample_mask);
+                if (rc_sym) encode_block_interleaved<LANES, HN, HE, false, true>(rcs, enc_data, *enc_recs, total_bases, sample_mask);
+                else        encode_block_interleaved<LANES, HN, HE, false, false>(rcs, enc_data, *enc_recs, total_bases, sample_mask);
             }
         };
         if (!has_ext) {
@@ -2373,7 +2485,7 @@ struct DnaCodec {
         }
         out_buf.clear();
         out_buf.reserve(total_sz);
-        out_buf.push_back(static_cast<uint8_t>(LANES));
+        out_buf.push_back(static_cast<uint8_t>((alpha_mode << 4) | static_cast<uint8_t>(LANES)));
         for (int k = 0; k < LANES; ++k) {
             uint32_t ssz = static_cast<uint32_t>(rcs[k].out.size());
             const uint8_t* p = reinterpret_cast<const uint8_t*>(&ssz);
@@ -2394,62 +2506,77 @@ struct DnaCodec {
         std::atomic<uint32_t>* reads_done_ptr = nullptr)
     {
         if (size < 1) return false;
-        uint8_t nstreams = data[0];
+        uint8_t alpha_mode = static_cast<uint8_t>(data[0] >> 4);
+        uint8_t nstreams = static_cast<uint8_t>(data[0] & 0x0Fu);
+        if (alpha_mode > 4) return false;
+
+        // When alpha_mode != 0, delay publishing reads_done_ptr until involution finishes (100% race-free!)
+        std::atomic<uint32_t>* inner_pub = (alpha_mode == 0) ? reads_done_ptr : nullptr;
+
         if (nstreams == 1) {
             RangeDecoder rc(data + 1, size - 1);
-            decode_block(rc, lengths, total_bases, dna_flags, out_seqs, out_mismatch_flags, reads_done_ptr);
-            return true;
-        }
-        if (nstreams != DEFAULT_MLP_LANES) return false;
-        constexpr int LANES = DEFAULT_MLP_LANES;
-        if (size < 1 + LANES * 4) return false;
-
-        uint32_t ssz[LANES];
-        std::memcpy(ssz, data + 1, LANES * 4);
-        const uint8_t* ptr = data + 1 + LANES * 4;
-        const uint8_t* end = data + size;
-        std::vector<RangeDecoder> rd_storage;
-        rd_storage.reserve(LANES);
-        std::array<RangeDecoder*, LANES> rds{};
-        for (int k = 0; k < LANES; ++k) {
-            if (static_cast<size_t>(end - ptr) < ssz[k]) return false;
-            rd_storage.emplace_back(ptr, ssz[k]);
-            rds[k] = &rd_storage.back();
-            ptr += ssz[k];
-        }
-
-        const bool has_N = (dna_flags & 1u) != 0;
-        const bool has_ext = (dna_flags & 2u) != 0;
-        const bool rc_sym = (dna_flags & 4u) != 0;
-        const bool fast_mode = (dna_flags & 8u) != 0;
-
-        uint64_t avg_len = lengths.empty() ? 0 : (total_bases / lengths.size());
-        uint32_t sample_mask = fast_mode ? ((avg_len >= 300) ? 3u : 1u)
-                                         : ((avg_len >= 300) ? 1u : 0u);
-        bool use_o11 = false;
-        init_tables(total_bases, sample_mask, use_o11, fast_mode);
-
-        if (out_seqs.size() != total_bases) out_seqs.resize(total_bases);
-        out_mismatch_flags.clear();
-        const uint32_t pub_step = (avg_len >= 300) ? 4u : 64u;
-
-        auto dispatch = [&](auto has_n_tag, auto has_ext_tag) {
-            constexpr bool HN = decltype(has_n_tag)::value;
-            constexpr bool HE = decltype(has_ext_tag)::value;
-            if (use_o11) {
-                if (rc_sym) decode_block_interleaved<LANES, HN, HE, true, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-                else        decode_block_interleaved<LANES, HN, HE, true, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-            } else {
-                if (rc_sym) decode_block_interleaved<LANES, HN, HE, false, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-                else        decode_block_interleaved<LANES, HN, HE, false, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, reads_done_ptr);
-            }
-        };
-        if (!has_ext) {
-            if (has_N) dispatch(std::true_type{}, std::false_type{});
-            else       dispatch(std::false_type{}, std::false_type{});
+            decode_block(rc, lengths, total_bases, dna_flags, out_seqs, out_mismatch_flags, inner_pub);
         } else {
-            if (has_N) dispatch(std::true_type{}, std::true_type{});
-            else       dispatch(std::false_type{}, std::true_type{});
+            if (nstreams != DEFAULT_MLP_LANES) return false;
+            constexpr int LANES = DEFAULT_MLP_LANES;
+            if (size < 1 + LANES * 4) return false;
+
+            uint32_t ssz[LANES];
+            std::memcpy(ssz, data + 1, LANES * 4);
+            const uint8_t* ptr = data + 1 + LANES * 4;
+            const uint8_t* end = data + size;
+            std::vector<RangeDecoder> rd_storage;
+            rd_storage.reserve(LANES);
+            std::array<RangeDecoder*, LANES> rds{};
+            for (int k = 0; k < LANES; ++k) {
+                if (static_cast<size_t>(end - ptr) < ssz[k]) return false;
+                rd_storage.emplace_back(ptr, ssz[k]);
+                rds[k] = &rd_storage.back();
+                ptr += ssz[k];
+            }
+
+            const bool has_N = (dna_flags & 1u) != 0;
+            const bool has_ext = (dna_flags & 2u) != 0;
+            const bool rc_sym = (dna_flags & 4u) != 0;
+            const bool fast_mode = (dna_flags & 8u) != 0;
+
+            uint64_t avg_len = lengths.empty() ? 0 : (total_bases / lengths.size());
+            uint32_t sample_mask = fast_mode ? ((avg_len >= 300) ? 3u : 1u)
+                                             : ((avg_len >= 300) ? 1u : 0u);
+            bool use_o11 = false;
+            init_tables(total_bases, sample_mask, use_o11, fast_mode);
+
+            if (out_seqs.size() != total_bases) out_seqs.resize(total_bases);
+            out_mismatch_flags.clear();
+            const uint32_t pub_step = (avg_len >= 300) ? 4u : 64u;
+
+            auto dispatch = [&](auto has_n_tag, auto has_ext_tag) {
+                constexpr bool HN = decltype(has_n_tag)::value;
+                constexpr bool HE = decltype(has_ext_tag)::value;
+                if (use_o11) {
+                    if (rc_sym) decode_block_interleaved<LANES, HN, HE, true, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, inner_pub);
+                    else        decode_block_interleaved<LANES, HN, HE, true, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, inner_pub);
+                } else {
+                    if (rc_sym) decode_block_interleaved<LANES, HN, HE, false, true>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, inner_pub);
+                    else        decode_block_interleaved<LANES, HN, HE, false, false>(rds, lengths, total_bases, sample_mask, pub_step, out_seqs, inner_pub);
+                }
+            };
+            if (!has_ext) {
+                if (has_N) dispatch(std::true_type{}, std::false_type{});
+                else       dispatch(std::false_type{}, std::false_type{});
+            } else {
+                if (has_N) dispatch(std::true_type{}, std::true_type{});
+                else       dispatch(std::false_type{}, std::true_type{});
+            }
+        }
+
+        if (alpha_mode != 0) {
+            auto lut = make_alpha_lut(alpha_mode);
+            uint8_t* p = out_seqs.data();
+            for (size_t i = 0; i < out_seqs.size(); ++i) p[i] = lut[p[i]];
+            if (reads_done_ptr) {
+                reads_done_ptr->store(static_cast<uint32_t>(lengths.size()), std::memory_order_release);
+            }
         }
         return true;
     }

@@ -697,9 +697,9 @@ struct QualCodec {
             const uint32_t rlen = rec.qual.len;
             if (rlen == 0) continue;
             const uint32_t eff_len = std::max<uint32_t>(1, rlen);
-            const uint32_t t35 = (35u * eff_len + 99u) / 100u;
-            const uint32_t t65 = (65u * eff_len + 99u) / 100u;
-            const uint32_t t85 = (85u * eff_len + 99u) / 100u;
+            const uint32_t t35 = static_cast<uint32_t>((35ULL * eff_len + 99ULL) / 100ULL);
+            const uint32_t t65 = static_cast<uint32_t>((65ULL * eff_len + 99ULL) / 100ULL);
+            const uint32_t t85 = static_cast<uint32_t>((85ULL * eff_len + 99ULL) / 100ULL);
             const uint32_t half_len = rlen >> 1;
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;
@@ -973,9 +973,9 @@ struct QualCodec {
             }
             const uint8_t* seq = ignore_seq ? nullptr : (seqs.data() + g_base);
             const uint32_t eff_len = std::max<uint32_t>(1, rlen);
-            const uint32_t t35 = (35u * eff_len + 99u) / 100u;
-            const uint32_t t65 = (65u * eff_len + 99u) / 100u;
-            const uint32_t t85 = (85u * eff_len + 99u) / 100u;
+            const uint32_t t35 = static_cast<uint32_t>((35ULL * eff_len + 99ULL) / 100ULL);
+            const uint32_t t65 = static_cast<uint32_t>((65ULL * eff_len + 99ULL) / 100ULL);
+            const uint32_t t85 = static_cast<uint32_t>((85ULL * eff_len + 99ULL) / 100ULL);
             const uint32_t half_len = rlen >> 1;
             int q1 = mode_id, q2 = mode_id, q3 = mode_id;
             uint32_t run_len = 0;

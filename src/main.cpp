@@ -148,7 +148,16 @@ static std::vector<uint8_t> compress_block(
     bool use_ref = (ref_graph != nullptr && !ref_graph->empty());
 
     FastqBlock blk = parse_fastq_buffer(data, size);
+    std::vector<uint8_t> wrap_flat_buf;
+    uint32_t wrap_width = 0;
+    const uint8_t* active_data = data;
     std::vector<uint8_t> out;
+
+    if (!blk.valid_fastq && size > 0) {
+        if (parse_wrapped_fastq_buffer(data, size, wrap_flat_buf, blk, wrap_width)) {
+            active_data = wrap_flat_buf.data();
+        }
+    }
 
     if (!blk.valid_fastq) {
         // Lossless raw fallback (order-1 range coded)
@@ -171,12 +180,11 @@ static std::vector<uint8_t> compress_block(
 
     // Optional biologically-lossless preprocessing (DNA stays 100% bit-exact!)
     std::vector<uint8_t> work_buf;
-    const uint8_t* active_data = data;
     bool do_reorder = (reorder_by_coord && use_ref);
     if (qmode != QualLossyMode::LOSSLESS || do_reorder) {
         BioTransformResult bt = use_ref
-            ? transform_ref_pileup_bio(data, blk, *ref_graph, qmode, do_reorder, base_idx)
-            : transform_qual_ref_free(data, blk, qmode);
+            ? transform_ref_pileup_bio(active_data, blk, *ref_graph, qmode, do_reorder, base_idx)
+            : transform_qual_ref_free(active_data, blk, qmode);
 
         // Materialize contiguous working buffer for transformed quals / reordered records
         size_t est = blk.total_bases * 2 + (canonical_hdr ? 0 : blk.total_header_bytes + blk.records.size() * 8) + 64;
@@ -189,14 +197,14 @@ static std::vector<uint8_t> compress_block(
             if (!canonical_hdr) {
                 nr.header.off = work_buf.size();
                 nr.header.len = r.header.len;
-                if (r.header.len) work_buf.insert(work_buf.end(), data + r.header.off, data + r.header.off + r.header.len);
+                if (r.header.len) work_buf.insert(work_buf.end(), active_data + r.header.off, active_data + r.header.off + r.header.len);
                 nr.plus.off = work_buf.size();
                 nr.plus.len = r.plus.len;
-                if (r.plus.len) work_buf.insert(work_buf.end(), data + r.plus.off, data + r.plus.off + r.plus.len);
+                if (r.plus.len) work_buf.insert(work_buf.end(), active_data + r.plus.off, active_data + r.plus.off + r.plus.len);
             }
             nr.seq.off = work_buf.size();
             nr.seq.len = r.seq.len;
-            if (r.seq.len) work_buf.insert(work_buf.end(), data + r.seq.off, data + r.seq.off + r.seq.len);
+            if (r.seq.len) work_buf.insert(work_buf.end(), active_data + r.seq.off, active_data + r.seq.off + r.seq.len);
 
             nr.qual.off = work_buf.size();
             nr.qual.len = r.qual.len;
@@ -344,9 +352,10 @@ static std::vector<uint8_t> compress_block(
     stats.hdr_ms = hdr_ms_local;
     stats.qual_ms = qual_ms_local;
 
-    // Serialize block: blk_type 0 = standard FASTQ, blk_type 2 = canonical-header FASTQ (0 header bytes!)
-    out.reserve(80 + qual_alpha.size() + rc_len.out.size() + hdr_out.size() + dna_out.size() + qual_out.size());
-    out.push_back(canonical_hdr ? 2 : 0);
+    // Serialize block: blk_type 0 = standard FASTQ, 2 = canonical-header FASTQ, 3 = wrapped FASTQ
+    out.reserve(84 + qual_alpha.size() + rc_len.out.size() + hdr_out.size() + dna_out.size() + qual_out.size());
+    uint8_t blk_type_out = canonical_hdr ? 2 : (wrap_width > 0 ? 3 : 0);
+    out.push_back(blk_type_out);
     uint8_t flags = (blk.use_crlf ? 1u : 0u)
                   | (blk.has_trailing_eol ? 2u : 0u)
                   | ((dna_flags & 15u) << 2)
@@ -355,6 +364,9 @@ static std::vector<uint8_t> compress_block(
     out.push_back(flags);
     if (use_ref) {
         write_pod(out, ref_hash);
+    }
+    if (blk_type_out == 3) {
+        write_pod(out, wrap_width);
     }
     write_pod(out, num_reads);
     write_pod(out, blk.total_bases);
@@ -416,7 +428,7 @@ static bool decompress_block(
         return true;
     }
 
-    if (blk_type != 0 && blk_type != 2) return false;
+    if (blk_type != 0 && blk_type != 2 && blk_type != 3) return false;
     bool canonical_hdr = (blk_type == 2);
 
     uint8_t flags = 0;
@@ -439,6 +451,11 @@ static bool decompress_block(
             std::cerr << "Error: reference/pangenome checksum mismatch! Pass the exact same -r FASTA file(s) used for compression\n";
             return false;
         }
+    }
+
+    uint32_t wrap_width = 0;
+    if (blk_type == 3) {
+        if (!read_pod(ptr, end, wrap_width) || wrap_width == 0) return false;
     }
 
     uint32_t num_reads = 0;
@@ -641,8 +658,15 @@ static bool decompress_block(
         return true;
     }
 
+    size_t extra_eols = 0;
+    if (wrap_width > 0) {
+        for (uint32_t i = 0; i < num_reads; ++i) {
+            uint32_t rlen = lengths[i];
+            if (rlen > wrap_width) extra_eols += static_cast<size_t>((rlen - 1) / wrap_width) * 2;
+        }
+    }
     size_t exact_size = dh.hdr_buf.size() + dh.plus_buf.size() + 2 * static_cast<size_t>(total_bases)
-                      + static_cast<size_t>(num_reads) * 2 + num_eols * eol_len;
+                      + static_cast<size_t>(num_reads) * 2 + (num_eols + extra_eols) * eol_len;
     out.alloc_uninit(exact_size);
     uint8_t* dst = out.data();
 
@@ -655,26 +679,57 @@ static bool decompress_block(
     const uint8_t* pbase = dh.plus_buf.data();
 
     uint64_t g_base = 0;
-    for (uint32_t i = 0; i < num_reads; ++i) {
-        *dst++ = '@';
-        uint64_t h0 = dh.hdr_off[i], hlen = dh.hdr_off[i + 1] - h0;
-        if (hlen) { std::memcpy(dst, hbase + h0, hlen); dst += hlen; }
-        write_eol();
-
-        uint32_t rlen = lengths[i];
-        if (rlen) { std::memcpy(dst, sbase + g_base, rlen); dst += rlen; }
-        write_eol();
-
-        *dst++ = '+';
-        uint64_t p0 = dh.plus_off[i], plen = dh.plus_off[i + 1] - p0;
-        if (plen) { std::memcpy(dst, pbase + p0, plen); dst += plen; }
-        write_eol();
-
-        if (rlen) { std::memcpy(dst, qbase + g_base, rlen); dst += rlen; }
-        if (i + 1 < num_reads || has_trailing_eol) {
+    if (wrap_width == 0) {
+        for (uint32_t i = 0; i < num_reads; ++i) {
+            *dst++ = '@';
+            uint64_t h0 = dh.hdr_off[i], hlen = dh.hdr_off[i + 1] - h0;
+            if (hlen) { std::memcpy(dst, hbase + h0, hlen); dst += hlen; }
             write_eol();
+
+            uint32_t rlen = lengths[i];
+            if (rlen) { std::memcpy(dst, sbase + g_base, rlen); dst += rlen; }
+            write_eol();
+
+            *dst++ = '+';
+            uint64_t p0 = dh.plus_off[i], plen = dh.plus_off[i + 1] - p0;
+            if (plen) { std::memcpy(dst, pbase + p0, plen); dst += plen; }
+            write_eol();
+
+            if (rlen) { std::memcpy(dst, qbase + g_base, rlen); dst += rlen; }
+            if (i + 1 < num_reads || has_trailing_eol) {
+                write_eol();
+            }
+            g_base += rlen;
         }
-        g_base += rlen;
+    } else {
+        auto write_wrapped = [&](const uint8_t* src, uint32_t rlen, bool trail_eol) {
+            uint32_t pos = 0;
+            while (pos < rlen) {
+                uint32_t chunk = std::min(wrap_width, rlen - pos);
+                std::memcpy(dst, src + pos, chunk);
+                dst += chunk;
+                pos += chunk;
+                if (pos < rlen || trail_eol) write_eol();
+            }
+            if (rlen == 0 && trail_eol) write_eol();
+        };
+        for (uint32_t i = 0; i < num_reads; ++i) {
+            *dst++ = '@';
+            uint64_t h0 = dh.hdr_off[i], hlen = dh.hdr_off[i + 1] - h0;
+            if (hlen) { std::memcpy(dst, hbase + h0, hlen); dst += hlen; }
+            write_eol();
+
+            uint32_t rlen = lengths[i];
+            write_wrapped(sbase + g_base, rlen, true);
+
+            *dst++ = '+';
+            uint64_t p0 = dh.plus_off[i], plen = dh.plus_off[i + 1] - p0;
+            if (plen) { std::memcpy(dst, pbase + p0, plen); dst += plen; }
+            write_eol();
+
+            write_wrapped(qbase + g_base, rlen, (i + 1 < num_reads || has_trailing_eol));
+            g_base += rlen;
+        }
     }
 
     return true;
@@ -1151,8 +1206,8 @@ int main(int argc, char** argv) {
                 }
                 blks.push_back({pos, bsz, cum_reads});
                 const uint8_t* ptr = mm.data + pos;
-                if (bsz >= 6 && (ptr[0] == 0 || ptr[0] == 2)) {
-                    size_t nr_off = 2 + ((ptr[1] & 128u) ? 8 : 0);
+                if (bsz >= 6 && (ptr[0] == 0 || ptr[0] == 2 || ptr[0] == 3)) {
+                    size_t nr_off = 2 + ((ptr[1] & 128u) ? 8 : 0) + (ptr[0] == 3 ? 4 : 0);
                     if (bsz >= nr_off + 4) {
                         uint32_t nr = 0;
                         std::memcpy(&nr, ptr + nr_off, 4);
@@ -1303,8 +1358,8 @@ int main(int argc, char** argv) {
                 }
                 off_batch[i] = cum_reads;
                 const uint8_t* ptr = comp_batch[i].data();
-                if (bsz >= 6 && (ptr[0] == 0 || ptr[0] == 2)) {
-                    size_t nr_off = 2 + ((ptr[1] & 128u) ? 8 : 0);
+                if (bsz >= 6 && (ptr[0] == 0 || ptr[0] == 2 || ptr[0] == 3)) {
+                    size_t nr_off = 2 + ((ptr[1] & 128u) ? 8 : 0) + (ptr[0] == 3 ? 4 : 0);
                     if (bsz >= nr_off + 4) {
                         uint32_t nr = 0;
                         std::memcpy(&nr, ptr + nr_off, 4);

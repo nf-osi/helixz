@@ -197,4 +197,150 @@ inline size_t find_fastq_split_boundary(const uint8_t* data, size_t size, size_t
     return static_cast<size_t>(cur - data);
 }
 
+// Parse constant-width multi-line wrapped FASTQ (e.g. 60/80-col wrapped seq & qual, valid per Cock et al. 2010).
+// Returns true iff every non-final wrapped seq/qual line has exact width wrap_width_out > 0 (100% byte-exact roundtrip).
+inline bool parse_wrapped_fastq_buffer(
+    const uint8_t* data, size_t size,
+    std::vector<uint8_t>& flat_out,
+    FastqBlock& blk_out,
+    uint32_t& wrap_width_out,
+    bool allow_crlf = true)
+{
+    flat_out.clear();
+    blk_out = FastqBlock{};
+    blk_out.valid_fastq = false;
+    blk_out.raw_bytes = size;
+    wrap_width_out = 0;
+    if (size == 0) return false;
+
+    const uint8_t* end = data + size;
+    if (allow_crlf) {
+        const uint8_t* nl0 = find_nl_simd(data, end);
+        if (nl0 && nl0 > data && nl0[-1] == '\r') blk_out.use_crlf = true;
+    }
+
+    flat_out.reserve(size);
+    blk_out.records.reserve(std::max<size_t>(64, size / 250));
+    const uint8_t* cur = data;
+
+    auto read_line = [&](const uint8_t*& lptr, uint32_t& llen, bool& saw_eol) -> bool {
+        if (cur >= end) return false;
+        lptr = cur;
+        const uint8_t* nl = find_nl_simd(cur, end);
+        if (nl) {
+            saw_eol = true;
+            size_t n = static_cast<size_t>(nl - cur);
+            cur = nl + 1;
+            if (blk_out.use_crlf) {
+                if (n > 0 && lptr[n - 1] == '\r') --n;
+                else return false;
+            }
+            llen = static_cast<uint32_t>(n);
+        } else {
+            saw_eol = false;
+            llen = static_cast<uint32_t>(end - cur);
+            cur = end;
+        }
+        return true;
+    };
+
+    uint32_t wrap_w = 0;
+    uint32_t max_single_len = 0;
+    while (cur < end) {
+        const uint8_t* lp = nullptr;
+        uint32_t ll = 0;
+        bool eol = false;
+
+        // 1. Header line
+        if (!read_line(lp, ll, eol) || !eol || ll == 0 || lp[0] != '@') {
+            if (blk_out.use_crlf) return parse_wrapped_fastq_buffer(data, size, flat_out, blk_out, wrap_width_out, false);
+            return false;
+        }
+        FastqRecordView rec{};
+        rec.header.off = flat_out.size();
+        rec.header.len = ll - 1;
+        flat_out.insert(flat_out.end(), lp + 1, lp + ll);
+
+        // 2. One or more sequence lines until '+' line
+        rec.seq.off = flat_out.size();
+        uint32_t seq_lines = 0;
+        uint32_t prev_sl = 0;
+        uint32_t s_total = 0;
+        const uint8_t* plus_p = nullptr;
+        uint32_t plus_l = 0;
+        bool plus_eol = false;
+        while (true) {
+            if (!read_line(lp, ll, eol) || !eol) {
+                if (blk_out.use_crlf) return parse_wrapped_fastq_buffer(data, size, flat_out, blk_out, wrap_width_out, false);
+                return false;
+            }
+            if (seq_lines > 0 && ll > 0 && lp[0] == '+') {
+                plus_p = lp; plus_l = ll; plus_eol = eol;
+                break;
+            }
+            if (seq_lines > 0) {
+                if (prev_sl == 0) return false;
+                if (wrap_w == 0) wrap_w = prev_sl;
+                else if (prev_sl != wrap_w) return false;
+                if (ll == 0) return false;
+            }
+            flat_out.insert(flat_out.end(), lp, lp + ll);
+            s_total += ll;
+            prev_sl = ll;
+            ++seq_lines;
+        }
+        if (seq_lines == 1) max_single_len = std::max(max_single_len, s_total);
+        if (wrap_w > 0 && prev_sl > wrap_w) return false;
+        rec.seq.len = s_total;
+
+        // 3. Plus line
+        if (!plus_eol || plus_l == 0 || plus_p[0] != '+') return false;
+        rec.plus.off = flat_out.size();
+        rec.plus.len = plus_l - 1;
+        flat_out.insert(flat_out.end(), plus_p + 1, plus_p + plus_l);
+
+        // 4. One or more quality lines matching s_total
+        rec.qual.off = flat_out.size();
+        uint32_t q_total = 0;
+        uint32_t q_lines = 0;
+        uint32_t prev_ql = 0;
+        bool last_eol = false;
+        while (true) {
+            if (!read_line(lp, ll, eol)) {
+                if (blk_out.use_crlf) return parse_wrapped_fastq_buffer(data, size, flat_out, blk_out, wrap_width_out, false);
+                return false;
+            }
+            if (q_lines > 0) {
+                if (prev_ql == 0) return false;
+                if (wrap_w == 0) wrap_w = prev_ql;
+                else if (prev_ql != wrap_w) return false;
+                if (ll == 0) return false;
+            }
+            flat_out.insert(flat_out.end(), lp, lp + ll);
+            q_total += ll;
+            prev_ql = ll;
+            last_eol = eol;
+            ++q_lines;
+            if (q_total >= s_total) break;
+            if (!eol) return false;
+        }
+        if (q_total != s_total) return false;
+        if (q_lines == 1) max_single_len = std::max(max_single_len, q_total);
+        if (wrap_w > 0 && prev_ql > wrap_w) return false;
+        if (!last_eol && cur < end) return false;
+        if (cur == end) blk_out.has_trailing_eol = last_eol;
+        rec.qual.len = q_total;
+
+        blk_out.total_bases += s_total;
+        blk_out.total_header_bytes += rec.header.len;
+        blk_out.total_plus_bytes += rec.plus.len;
+        blk_out.records.push_back(rec);
+    }
+
+    if (wrap_w == 0 || blk_out.records.empty() || max_single_len > wrap_w) return false;
+    blk_out.valid_fastq = true;
+    wrap_width_out = wrap_w;
+    return true;
+}
+
 } // namespace helixz

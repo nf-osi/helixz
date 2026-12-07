@@ -44,7 +44,7 @@ static inline uint8_t nib_to_hex(int v) {
     return static_cast<uint8_t>((v < 10) ? ('0' + v) : ('a' + v - 10));
 }
 
-static constexpr int MAX_HDR_COLS = 32;
+static constexpr int MAX_HDR_COLS = 96;
 
 inline int tokenize_header(const uint8_t* data, uint32_t len, HeaderToken out[MAX_HDR_COLS]) {
     if (len == 0) return 0;
@@ -136,7 +136,7 @@ struct HeaderCodecState {
     uint8_t prev_delims[MAX_HDR_COLS]{};
     uint8_t prev_is_uint[MAX_HDR_COLS]{};
     std::string prev_r1_hdr;
-    bool prev_was_r1 = false;
+    int r1_mate_pos = -1;
 
     // Plus-line model
     Model4 plus_mode_model[4];
@@ -189,23 +189,35 @@ struct HeaderCodecState {
 
     inline void update_r1_cache(const uint8_t* data, uint32_t len) {
         if (len >= 2 && data[len - 2] == '/' && data[len - 1] == '1') {
-            prev_was_r1 = true;
+            r1_mate_pos = static_cast<int>(len - 1);
             prev_r1_hdr.assign(reinterpret_cast<const char*>(data), len);
-        } else {
-            prev_was_r1 = false;
+            return;
         }
+        // Illumina Casava 1.8+ / Element AVITI / NovaSeq X: "... 1:N:0:INDEX"
+        const uint8_t* sp = static_cast<const uint8_t*>(std::memchr(data, ' ', len));
+        if (sp != nullptr) {
+            size_t pos = static_cast<size_t>(sp - data) + 1;
+            if (pos + 1 < len && data[pos] == '1' && data[pos + 1] == ':') {
+                r1_mate_pos = static_cast<int>(pos);
+                prev_r1_hdr.assign(reinterpret_cast<const char*>(data), len);
+                return;
+            }
+        }
+        r1_mate_pos = -1;
     }
 
     void encode_header(RangeEncoder& rc, const uint8_t* data, uint32_t len,
                        uint32_t seq_len = 0, bool* out_is_mate_r2 = nullptr) {
         if (out_is_mate_r2) *out_is_mate_r2 = false;
-        if (prev_was_r1) {
-            bool is_r2 = (len == prev_r1_hdr.size() && len >= 2 &&
-                          data[len - 1] == '2' &&
-                          std::memcmp(data, prev_r1_hdr.data(), len - 1) == 0);
+        if (r1_mate_pos >= 0) {
+            size_t mp = static_cast<size_t>(r1_mate_pos);
+            bool is_r2 = (len == prev_r1_hdr.size() && mp < len &&
+                          data[mp] == '2' &&
+                          std::memcmp(data, prev_r1_hdr.data(), mp) == 0 &&
+                          (mp + 1 == len || std::memcmp(data + mp + 1, prev_r1_hdr.data() + mp + 1, len - mp - 1) == 0));
             mate_r2_bm.encode(rc, is_r2 ? 1 : 0, 5);
             if (is_r2) {
-                prev_was_r1 = false;
+                r1_mate_pos = -1;
                 if (out_is_mate_r2) *out_is_mate_r2 = true;
                 return; // Keep cols at R1 state for smooth R1->R1 deltas!
             }
@@ -306,11 +318,12 @@ struct HeaderCodecState {
     void decode_header(RangeDecoder& rc, std::vector<uint8_t>& out,
                        uint32_t seq_len = 0, bool* out_is_mate_r2 = nullptr) {
         if (out_is_mate_r2) *out_is_mate_r2 = false;
-        if (prev_was_r1) {
+        if (r1_mate_pos >= 0) {
             if (mate_r2_bm.decode(rc, 5)) {
+                size_t base_off = out.size();
                 out.insert(out.end(), prev_r1_hdr.begin(), prev_r1_hdr.end());
-                out.back() = '2';
-                prev_was_r1 = false;
+                out[base_off + static_cast<size_t>(r1_mate_pos)] = '2';
+                r1_mate_pos = -1;
                 if (out_is_mate_r2) *out_is_mate_r2 = true;
                 return;
             }
