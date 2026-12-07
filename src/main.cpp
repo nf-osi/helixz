@@ -18,13 +18,86 @@
 #include <unordered_map>
 #include <thread>
 #include <future>
+#include <mutex>
+#include <condition_variable>
 #include <chrono>
 #include <memory>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace helixz;
 
 static constexpr char MAGIC[4] = {'H', 'X', 'Z', '1'};
 static constexpr size_t DEFAULT_BLOCK_SIZE = 64 * 1024 * 1024; // 64 MB per block
+
+struct MMapFile {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    int fd = -1;
+
+    bool open_ro(const std::string& path) {
+#if defined(__unix__) || defined(__APPLE__)
+        fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            ::close(fd);
+            fd = -1;
+            return false;
+        }
+        size = static_cast<size_t>(st.st_size);
+        void* p = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p == MAP_FAILED) {
+            ::close(fd);
+            fd = -1;
+            size = 0;
+            return false;
+        }
+        ::madvise(p, size, MADV_SEQUENTIAL);
+        data = static_cast<const uint8_t*>(p);
+        return true;
+#else
+        (void)path;
+        return false;
+#endif
+    }
+
+    ~MMapFile() {
+#if defined(__unix__) || defined(__APPLE__)
+        if (data && size > 0) ::munmap(const_cast<uint8_t*>(data), size);
+        if (fd >= 0) ::close(fd);
+#endif
+    }
+};
+
+// Non-zero-initializing output buffer for FASTQ decompression (avoids 50+ MB redundant memset(0)!)
+struct RawBuffer {
+    std::unique_ptr<uint8_t[]> ptr;
+    size_t sz = 0;
+    size_t cap = 0;
+
+    void alloc_uninit(size_t n) {
+        if (n > cap) {
+            ptr = std::make_unique_for_overwrite<uint8_t[]>(n);
+            cap = n;
+        }
+        sz = n;
+    }
+    void shrink_len(size_t n) { sz = n; }
+    uint8_t* data() { return ptr.get(); }
+    const uint8_t* data() const { return ptr.get(); }
+    size_t size() const { return sz; }
+    bool empty() const { return sz == 0; }
+    void reset() { ptr.reset(); sz = 0; cap = 0; }
+};
+
+static inline bool write_all_fp(std::FILE* fp, const void* buf, size_t n) {
+    return n == 0 || std::fwrite(buf, 1, n, fp) == n;
+}
 
 template <typename T>
 static void write_pod(std::vector<uint8_t>& dst, const T& v) {
@@ -224,18 +297,22 @@ static std::vector<uint8_t> compress_block(
         qual_out = std::move(rc_qual.out);
     };
 
-    if (use_ref && !canonical_hdr) {
+    std::future<void> h_fut, q_fut;
+    if (threads >= 3 && !use_ref) {
+        h_fut = std::async(std::launch::async, encode_hdr_fn);
+        q_fut = std::async(std::launch::async, encode_qual_fn);
+    } else if (threads >= 2) {
+        if (use_ref && !canonical_hdr) {
+            q_fut = std::async(std::launch::async, encode_qual_fn);
+            encode_hdr_fn();
+        } else {
+            q_fut = std::async(std::launch::async, [&]() {
+                encode_hdr_fn();
+                encode_qual_fn();
+            });
+        }
+    } else if (use_ref && !canonical_hdr) {
         encode_hdr_fn();
-    }
-
-    auto encode_hdr_qual_fn = [&]() {
-        if (!(use_ref && !canonical_hdr)) encode_hdr_fn();
-        encode_qual_fn();
-    };
-
-    std::future<void> hq_fut;
-    if (threads >= 2) {
-        hq_fut = std::async(std::launch::async, encode_hdr_qual_fn);
     }
 
     // 2. DNA stream on main thread (Reference/Pangenome Graph or Reference-Free)
@@ -256,10 +333,14 @@ static std::vector<uint8_t> compress_block(
         stats.dna_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
-    if (threads >= 2) {
-        hq_fut.get();
+    if (threads >= 3 && !use_ref) {
+        h_fut.get();
+        q_fut.get();
+    } else if (threads >= 2) {
+        q_fut.get();
     } else {
-        encode_hdr_qual_fn();
+        if (!(use_ref && !canonical_hdr)) encode_hdr_fn();
+        encode_qual_fn();
     }
     stats.hdr_ms = hdr_ms_local;
     stats.qual_ms = qual_ms_local;
@@ -309,7 +390,7 @@ static std::vector<uint8_t> compress_block(
 static bool decompress_block(
     const uint8_t* data, size_t size, int threads,
     const std::string* ref_graph, uint64_t ref_hash,
-    uint64_t block_read_offset, std::vector<uint8_t>& out,
+    uint64_t block_read_offset, RawBuffer& out,
     WorkerScratch& ws)
 {
     const uint8_t* ptr = data;
@@ -325,11 +406,12 @@ static bool decompress_block(
         if (static_cast<size_t>(end - ptr) < clen) return false;
         RangeDecoder rc(ptr, clen);
         std::vector<BitTreeModel<8>> o1(256);
-        out.resize(raw_len);
+        out.alloc_uninit(raw_len);
+        uint8_t* odst = out.data();
         uint8_t prev = 0;
         for (uint64_t i = 0; i < raw_len; ++i) {
             uint8_t b = static_cast<uint8_t>(o1[prev].decode(rc, 5));
-            out[i] = b;
+            odst[i] = b;
             prev = b;
         }
         return true;
@@ -451,23 +533,16 @@ static bool decompress_block(
         }
     };
 
-    if (use_ref && !canonical_hdr) {
-        decode_hdr_fn();
-    }
-
-    auto decode_hdr_qual_fn = [&](const std::atomic<uint32_t>* dna_done_ptr, std::atomic<uint32_t>* qual_done_ptr) {
-        if (!(use_ref && !canonical_hdr)) decode_hdr_fn();
-        {
-            RangeDecoder rc_qual(qual_ptr, qual_sz);
-            if (ultra_mode) {
-                PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, dna_done_ptr);
-            } else {
-                std::vector<uint8_t> empty_mm;
-                ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals,
-                                       qual_first ? nullptr : dna_done_ptr,
-                                       qual_first,
-                                       qual_first ? qual_done_ptr : nullptr);
-            }
+    auto decode_qual_fn = [&](const std::atomic<uint32_t>* dna_done_ptr, std::atomic<uint32_t>* qual_done_ptr) {
+        RangeDecoder rc_qual(qual_ptr, qual_sz);
+        if (ultra_mode) {
+            PaqQualCodec::decode_block(rc_qual, lengths, seqs.data(), qual_alpha, quals, dna_done_ptr);
+        } else {
+            std::vector<uint8_t> empty_mm;
+            ws.qcodec.decode_block(rc_qual, lengths, seqs, empty_mm, qual_alpha, qual_mode_sym, quals,
+                                   qual_first ? nullptr : dna_done_ptr,
+                                   qual_first,
+                                   qual_first ? qual_done_ptr : nullptr);
         }
     };
 
@@ -489,23 +564,44 @@ static bool decompress_block(
         }
     };
 
-    if (threads >= 2) {
-        auto hq_fut = std::async(std::launch::async, decode_hdr_qual_fn,
-                                 qual_first ? nullptr : &dna_reads_done,
-                                 qual_first ? &qual_reads_done : nullptr);
-        decode_dna_fn(qual_first ? nullptr : &dna_reads_done,
-                      qual_first ? &qual_reads_done : nullptr);
-        hq_fut.get();
+    if (threads >= 3 && !use_ref) {
+        auto h_fut = std::async(std::launch::async, decode_hdr_fn);
+        auto q_fut = std::async(std::launch::async, decode_qual_fn, &dna_reads_done, nullptr);
+        decode_dna_fn(&dna_reads_done, nullptr);
+        h_fut.get();
+        q_fut.get();
+    } else if (threads >= 2) {
+        if (use_ref && qual_first) {
+            auto q_fut = std::async(std::launch::async, decode_qual_fn, nullptr, &qual_reads_done);
+            decode_hdr_fn();
+            decode_dna_fn(nullptr, &qual_reads_done);
+            q_fut.get();
+        } else if (use_ref) {
+            decode_hdr_fn();
+            auto q_fut = std::async(std::launch::async, decode_qual_fn, &dna_reads_done, nullptr);
+            decode_dna_fn(&dna_reads_done, nullptr);
+            q_fut.get();
+        } else {
+            auto hq_fut = std::async(std::launch::async, [&]() {
+                decode_hdr_fn();
+                decode_qual_fn(&dna_reads_done, nullptr);
+            });
+            decode_dna_fn(&dna_reads_done, nullptr);
+            hq_fut.get();
+        }
     } else if (qual_first) {
-        decode_hdr_qual_fn(nullptr, nullptr);
+        decode_hdr_fn();
+        decode_qual_fn(nullptr, nullptr);
         decode_dna_fn(nullptr, nullptr);
     } else {
+        if (use_ref) decode_hdr_fn();
         decode_dna_fn(nullptr, nullptr);
-        decode_hdr_qual_fn(nullptr, nullptr);
+        if (!use_ref) decode_hdr_fn();
+        decode_qual_fn(nullptr, nullptr);
     }
     if (!dna_ok) return false;
 
-    // 3. Direct memcpy FASTQ reassembly
+    // 3. Direct memcpy FASTQ reassembly (zero-fill-free!)
     size_t eol_len = use_crlf ? 2 : 1;
     size_t num_eols = (num_reads == 0) ? 0 : (static_cast<size_t>(num_reads) * 4 - (has_trailing_eol ? 0 : 1));
     const uint8_t* sbase = seqs.data();
@@ -513,7 +609,7 @@ static bool decompress_block(
 
     if (canonical_hdr) {
         size_t max_sz = 2 * static_cast<size_t>(total_bases) + static_cast<size_t>(num_reads) * (24 + 4 * eol_len);
-        out.resize(max_sz);
+        out.alloc_uninit(max_sz);
         uint8_t* dst = out.data();
         auto write_eol = [&]() {
             if (use_crlf) *dst++ = '\r';
@@ -542,13 +638,13 @@ static bool decompress_block(
             }
             g_base += rlen;
         }
-        out.resize(static_cast<size_t>(dst - out.data()));
+        out.shrink_len(static_cast<size_t>(dst - out.data()));
         return true;
     }
 
     size_t exact_size = dh.hdr_buf.size() + dh.plus_buf.size() + 2 * static_cast<size_t>(total_bases)
                       + static_cast<size_t>(num_reads) * 2 + num_eols * eol_len;
-    out.resize(exact_size);
+    out.alloc_uninit(exact_size);
     uint8_t* dst = out.data();
 
     auto write_eol = [&]() {
@@ -759,17 +855,36 @@ int main(int argc, char** argv) {
     const std::string& in_path = pos_args[0];
     const std::string& out_path = pos_args[1];
 
+    auto accum_stats = [](BlockStats& tot, const BlockStats& st) {
+        tot.num_reads += st.num_reads;
+        tot.total_bases += st.total_bases;
+        tot.len_bytes += st.len_bytes;
+        tot.hdr_bytes += st.hdr_bytes;
+        tot.dna_bytes += st.dna_bytes;
+        tot.qual_bytes += st.qual_bytes;
+        tot.meta_bytes += st.meta_bytes;
+        tot.dna_ms += st.dna_ms;
+        tot.qual_ms += st.qual_ms;
+        tot.hdr_ms += st.hdr_ms;
+    };
+
     if (mode == "c") {
-        std::ifstream fin(in_path, std::ios::binary);
-        if (!fin) {
-            std::cerr << "Error: cannot open input file " << in_path << "\n";
-            return 1;
+        MMapFile mm;
+        bool use_mmap = mm.open_ro(in_path);
+        std::ifstream fin;
+        if (!use_mmap) {
+            fin.open(in_path, std::ios::binary);
+            if (!fin) {
+                std::cerr << "Error: cannot open input file " << in_path << "\n";
+                return 1;
+            }
         }
-        std::ofstream fout(out_path, std::ios::binary);
+        std::FILE* fout = std::fopen(out_path.c_str(), "wb");
         if (!fout) {
             std::cerr << "Error: cannot open output file " << out_path << "\n";
             return 1;
         }
+        std::setvbuf(fout, nullptr, _IOFBF, 1 << 20);
 
         // Build read-only base reference k-mer index ONCE and share across all blocks & threads
         RefPanGraphCodec::BaseRefIndex base_ref_idx;
@@ -781,90 +896,191 @@ int main(int argc, char** argv) {
 
         // Write header with placeholder nblocks (patched at EOF)
         uint32_t nblocks = 0;
-        fout.write(MAGIC, 4);
-        fout.write(reinterpret_cast<const char*>(&nblocks), sizeof(nblocks));
-
-        std::vector<uint8_t> carry;
-        bool eof_reached = false;
-        const int batch_cap = std::max(1, threads);
-        std::vector<std::unique_ptr<WorkerScratch>> scratch(batch_cap);
+        bool io_ok = write_all_fp(fout, MAGIC, 4) && write_all_fp(fout, &nblocks, sizeof(nblocks));
         BlockStats tot{};
 
-        while (true) {
-            std::vector<std::vector<uint8_t>> raw_batch;
-            raw_batch.reserve(batch_cap);
-            for (int b = 0; b < batch_cap; ++b) {
-                std::vector<uint8_t> chunk;
-                if (!read_next_chunk(fin, block_size, carry, chunk, eof_reached)) break;
-                raw_batch.push_back(std::move(chunk));
+        if (use_mmap) {
+            std::vector<std::pair<size_t, size_t>> slices;
+            if (mm.size <= block_size) {
+                slices.emplace_back(0, mm.size);
+            } else {
+                size_t pos = 0;
+                while (pos < mm.size) {
+                    size_t end_pos = find_fastq_split_boundary(mm.data, mm.size, pos, block_size);
+                    slices.emplace_back(pos, end_pos - pos);
+                    pos = end_pos;
+                }
             }
-            if (raw_batch.empty()) break;
-
-            size_t nb = raw_batch.size();
-            std::vector<std::vector<uint8_t>> comp_batch(nb);
-            std::vector<BlockStats> st_batch(nb);
-
-            for (size_t i = 0; i < nb; ++i) {
-                if (!scratch[i]) scratch[i] = std::make_unique<WorkerScratch>();
-            }
-
-            if (nb == 1 || threads == 1) {
-                for (size_t i = 0; i < nb; ++i) {
-                    comp_batch[i] = compress_block(
-                        raw_batch[i].data(), raw_batch[i].size(), threads, level,
-                        ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st_batch[i], *scratch[0]);
+            const size_t total_blks = slices.size();
+            if (total_blks == 1 || threads == 1) {
+                auto ws = std::make_unique<WorkerScratch>();
+                for (size_t i = 0; i < total_blks && io_ok; ++i) {
+                    BlockStats st{};
+                    auto cb = compress_block(
+                        mm.data + slices[i].first, slices[i].second, threads, level,
+                        ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st, *ws);
+                    uint32_t bsz = static_cast<uint32_t>(cb.size());
+                    if (!write_all_fp(fout, &bsz, sizeof(bsz)) || !write_all_fp(fout, cb.data(), bsz)) {
+                        io_ok = false;
+                        break;
+                    }
+                    ++nblocks;
+                    accum_stats(tot, st);
                 }
             } else {
-                int sub_threads = std::max(1, threads / static_cast<int>(nb));
-                std::vector<std::future<void>> futs;
-                futs.reserve(nb);
-                for (size_t i = 0; i < nb; ++i) {
-                    futs.push_back(std::async(std::launch::async, [&, i]() {
-                        comp_batch[i] = compress_block(
-                            raw_batch[i].data(), raw_batch[i].size(), sub_threads, level,
-                            ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st_batch[i], *scratch[i]);
-                    }));
-                }
-                for (auto& f : futs) f.get();
-            }
+                // Streaming lock-free-claim worker pool + async ordered writer thread (zero batch barriers!)
+                const int nworkers = std::min<int>(threads, static_cast<int>(total_blks));
+                const int sub_threads = std::max(1, threads / nworkers);
+                const size_t max_inflight = static_cast<size_t>(nworkers) + 2;
 
-            for (size_t i = 0; i < nb; ++i) {
-                uint32_t bsz = static_cast<uint32_t>(comp_batch[i].size());
-                fout.write(reinterpret_cast<const char*>(&bsz), sizeof(bsz));
-                if (bsz > 0) {
-                    fout.write(reinterpret_cast<const char*>(comp_batch[i].data()), bsz);
+                std::mutex mtx;
+                std::condition_variable cv_writer, cv_worker;
+                size_t next_claim = 0;
+                size_t next_write = 0;
+                bool write_err = !io_ok;
+                std::vector<std::vector<uint8_t>> ready_buf(total_blks);
+                std::vector<BlockStats> ready_st(total_blks);
+                std::vector<uint8_t> ready_flag(total_blks, 0);
+
+                std::thread writer_thr([&]() {
+                    while (true) {
+                        std::vector<uint8_t> buf;
+                        BlockStats st{};
+                        {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv_writer.wait(lk, [&]() {
+                                return write_err || next_write >= total_blks || ready_flag[next_write] != 0;
+                            });
+                            if (write_err || next_write >= total_blks) break;
+                            buf = std::move(ready_buf[next_write]);
+                            st = ready_st[next_write];
+                            ready_flag[next_write] = 2;
+                            ++next_write;
+                        }
+                        cv_worker.notify_all();
+                        uint32_t bsz = static_cast<uint32_t>(buf.size());
+                        if (!write_all_fp(fout, &bsz, sizeof(bsz)) || !write_all_fp(fout, buf.data(), bsz)) {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            write_err = true;
+                            cv_worker.notify_all();
+                            break;
+                        }
+                        ++nblocks;
+                        accum_stats(tot, st);
+                    }
+                });
+
+                std::vector<std::thread> workers;
+                workers.reserve(nworkers);
+                for (int w = 0; w < nworkers; ++w) {
+                    workers.emplace_back([&]() {
+                        auto ws = std::make_unique<WorkerScratch>();
+                        while (true) {
+                            size_t idx = 0;
+                            {
+                                std::unique_lock<std::mutex> lk(mtx);
+                                cv_worker.wait(lk, [&]() {
+                                    return write_err || next_claim >= total_blks || (next_claim - next_write) < max_inflight;
+                                });
+                                if (write_err || next_claim >= total_blks) break;
+                                idx = next_claim++;
+                            }
+                            BlockStats st{};
+                            auto cb = compress_block(
+                                mm.data + slices[idx].first, slices[idx].second, sub_threads, level,
+                                ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st, *ws);
+                            {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                ready_buf[idx] = std::move(cb);
+                                ready_st[idx] = st;
+                                ready_flag[idx] = 1;
+                            }
+                            cv_writer.notify_one();
+                        }
+                    });
                 }
-                ++nblocks;
-                tot.num_reads += st_batch[i].num_reads;
-                tot.total_bases += st_batch[i].total_bases;
-                tot.len_bytes += st_batch[i].len_bytes;
-                tot.hdr_bytes += st_batch[i].hdr_bytes;
-                tot.dna_bytes += st_batch[i].dna_bytes;
-                tot.qual_bytes += st_batch[i].qual_bytes;
-                tot.meta_bytes += st_batch[i].meta_bytes;
-                tot.dna_ms += st_batch[i].dna_ms;
-                tot.qual_ms += st_batch[i].qual_ms;
-                tot.hdr_ms += st_batch[i].hdr_ms;
+
+                for (auto& t : workers) t.join();
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    cv_writer.notify_all();
+                }
+                writer_thr.join();
+                if (write_err) io_ok = false;
+            }
+        } else {
+            // Streaming fallback for 0-byte files / non-regular inputs (pipes, FIFOs)
+            std::vector<uint8_t> carry;
+            bool eof_reached = false;
+            const int batch_cap = std::max(1, threads);
+            std::vector<std::unique_ptr<WorkerScratch>> scratch(batch_cap);
+
+            while (io_ok) {
+                std::vector<std::vector<uint8_t>> raw_batch;
+                raw_batch.reserve(batch_cap);
+                for (int b = 0; b < batch_cap; ++b) {
+                    std::vector<uint8_t> chunk;
+                    if (!read_next_chunk(fin, block_size, carry, chunk, eof_reached)) break;
+                    raw_batch.push_back(std::move(chunk));
+                }
+                if (raw_batch.empty()) break;
+
+                size_t nb = raw_batch.size();
+                std::vector<std::vector<uint8_t>> comp_batch(nb);
+                std::vector<BlockStats> st_batch(nb);
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!scratch[i]) scratch[i] = std::make_unique<WorkerScratch>();
+                }
+                if (nb == 1 || threads == 1) {
+                    for (size_t i = 0; i < nb; ++i) {
+                        comp_batch[i] = compress_block(
+                            raw_batch[i].data(), raw_batch[i].size(), threads, level,
+                            ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st_batch[i], *scratch[0]);
+                    }
+                } else {
+                    int sub_threads = std::max(1, threads / static_cast<int>(nb));
+                    std::vector<std::future<void>> futs;
+                    futs.reserve(nb);
+                    for (size_t i = 0; i < nb; ++i) {
+                        futs.push_back(std::async(std::launch::async, [&, i]() {
+                            comp_batch[i] = compress_block(
+                                raw_batch[i].data(), raw_batch[i].size(), sub_threads, level,
+                                ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st_batch[i], *scratch[i]);
+                        }));
+                    }
+                    for (auto& f : futs) f.get();
+                }
+                for (size_t i = 0; i < nb; ++i) {
+                    uint32_t bsz = static_cast<uint32_t>(comp_batch[i].size());
+                    if (!write_all_fp(fout, &bsz, sizeof(bsz)) || !write_all_fp(fout, comp_batch[i].data(), bsz)) {
+                        io_ok = false;
+                        break;
+                    }
+                    ++nblocks;
+                    accum_stats(tot, st_batch[i]);
+                }
             }
         }
 
         // Preserve empty 0-byte file support (1 empty block)
-        if (nblocks == 0) {
+        if (io_ok && nblocks == 0) {
             BlockStats st{};
-            if (!scratch[0]) scratch[0] = std::make_unique<WorkerScratch>();
+            auto ws = std::make_unique<WorkerScratch>();
             auto cb = compress_block(nullptr, 0, threads, level,
-                ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st, *scratch[0]);
+                ref_ptr, ref_hash, base_idx_ptr, qmode, canonical_hdr, reorder_by_coord, st, *ws);
             uint32_t bsz = static_cast<uint32_t>(cb.size());
-            fout.write(reinterpret_cast<const char*>(&bsz), sizeof(bsz));
-            if (bsz > 0) fout.write(reinterpret_cast<const char*>(cb.data()), bsz);
+            io_ok = write_all_fp(fout, &bsz, sizeof(bsz)) && write_all_fp(fout, cb.data(), bsz);
             nblocks = 1;
         }
 
         // Patch final block count at offset 4
-        fout.seekp(4);
-        fout.write(reinterpret_cast<const char*>(&nblocks), sizeof(nblocks));
-        fout.close();
-        if (!fout) {
+        if (io_ok) {
+            if (std::fseek(fout, 4, SEEK_SET) != 0 || !write_all_fp(fout, &nblocks, sizeof(nblocks))) {
+                io_ok = false;
+            }
+        }
+        if (std::fclose(fout) != 0) io_ok = false;
+        if (!io_ok) {
             std::cerr << "Error: failed writing output file " << out_path << "\n";
             return 1;
         }
@@ -882,25 +1098,187 @@ int main(int argc, char** argv) {
         }
         return 0;
     } else if (mode == "d") {
-        std::ifstream fin(in_path, std::ios::binary);
-        if (!fin) {
-            std::cerr << "Error: cannot open input file " << in_path << "\n";
-            return 1;
-        }
-        char magic_buf[4] = {};
+        MMapFile mm;
+        bool use_mmap = mm.open_ro(in_path);
+        std::ifstream fin;
         uint32_t nblocks = 0;
-        if (!fin.read(magic_buf, 4) || std::memcmp(magic_buf, MAGIC, 4) != 0 ||
-            !fin.read(reinterpret_cast<char*>(&nblocks), sizeof(nblocks))) {
-            std::cerr << "Error: invalid HelixZ file\n";
-            return 1;
+
+        if (use_mmap) {
+            if (mm.size < 8 || std::memcmp(mm.data, MAGIC, 4) != 0) {
+                std::cerr << "Error: invalid HelixZ file\n";
+                return 1;
+            }
+            std::memcpy(&nblocks, mm.data + 4, sizeof(nblocks));
+        } else {
+            fin.open(in_path, std::ios::binary);
+            if (!fin) {
+                std::cerr << "Error: cannot open input file " << in_path << "\n";
+                return 1;
+            }
+            char magic_buf[4] = {};
+            if (!fin.read(magic_buf, 4) || std::memcmp(magic_buf, MAGIC, 4) != 0 ||
+                !fin.read(reinterpret_cast<char*>(&nblocks), sizeof(nblocks))) {
+                std::cerr << "Error: invalid HelixZ file\n";
+                return 1;
+            }
         }
 
-        std::ofstream fout(out_path, std::ios::binary);
+        std::FILE* fout = std::fopen(out_path.c_str(), "wb");
         if (!fout) {
             std::cerr << "Error: cannot open output file " << out_path << "\n";
             return 1;
         }
+        std::setvbuf(fout, nullptr, _IOFBF, 1 << 20);
 
+        if (use_mmap) {
+            struct BlkDesc { size_t off; uint32_t sz; uint64_t read_off; };
+            std::vector<BlkDesc> blks;
+            blks.reserve(nblocks);
+            size_t pos = 8;
+            uint64_t cum_reads = 0;
+            for (uint32_t i = 0; i < nblocks; ++i) {
+                if (pos + 4 > mm.size) {
+                    std::cerr << "Error: truncated block header " << i << "\n";
+                    std::fclose(fout);
+                    return 1;
+                }
+                uint32_t bsz = 0;
+                std::memcpy(&bsz, mm.data + pos, 4);
+                pos += 4;
+                if (pos + bsz > mm.size) {
+                    std::cerr << "Error: truncated block " << i << "\n";
+                    std::fclose(fout);
+                    return 1;
+                }
+                blks.push_back({pos, bsz, cum_reads});
+                const uint8_t* ptr = mm.data + pos;
+                if (bsz >= 6 && (ptr[0] == 0 || ptr[0] == 2)) {
+                    size_t nr_off = 2 + ((ptr[1] & 128u) ? 8 : 0);
+                    if (bsz >= nr_off + 4) {
+                        uint32_t nr = 0;
+                        std::memcpy(&nr, ptr + nr_off, 4);
+                        cum_reads += nr;
+                    }
+                }
+                pos += bsz;
+            }
+
+            bool ok = true;
+            if (nblocks <= 1 || threads == 1) {
+                auto ws = std::make_unique<WorkerScratch>();
+                RawBuffer out_buf;
+                for (uint32_t i = 0; i < nblocks; ++i) {
+                    if (!decompress_block(mm.data + blks[i].off, blks[i].sz, threads,
+                                          ref_ptr, ref_hash, blks[i].read_off, out_buf, *ws)) {
+                        ok = false;
+                        break;
+                    }
+                    if (!write_all_fp(fout, out_buf.data(), out_buf.size())) {
+                        std::cerr << "Error: failed writing output file " << out_path << "\n";
+                        std::fclose(fout);
+                        return 1;
+                    }
+                }
+            } else {
+                // Streaming lock-free-claim worker pool + async ordered writer thread (zero batch barriers!)
+                const int nworkers = std::min<int>(threads, static_cast<int>(nblocks));
+                const int sub_threads = std::max(1, threads / nworkers);
+                const uint32_t max_inflight = static_cast<uint32_t>(nworkers) + 2;
+
+                std::mutex mtx;
+                std::condition_variable cv_writer, cv_worker;
+                uint32_t next_claim = 0;
+                uint32_t next_write = 0;
+                bool dec_err = false;
+                bool write_err = false;
+                std::vector<RawBuffer> ready_buf(nblocks);
+                std::vector<uint8_t> ready_flag(nblocks, 0);
+
+                std::thread writer_thr([&]() {
+                    while (true) {
+                        RawBuffer buf;
+                        {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv_writer.wait(lk, [&]() {
+                                return dec_err || write_err || next_write >= nblocks || ready_flag[next_write] != 0;
+                            });
+                            if (dec_err || write_err || next_write >= nblocks) break;
+                            buf = std::move(ready_buf[next_write]);
+                            ready_flag[next_write] = 2;
+                            ++next_write;
+                        }
+                        cv_worker.notify_all();
+                        if (!write_all_fp(fout, buf.data(), buf.size())) {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            write_err = true;
+                            cv_worker.notify_all();
+                            break;
+                        }
+                        buf.reset(); // Release memory immediately after write!
+                    }
+                });
+
+                std::vector<std::thread> workers;
+                workers.reserve(nworkers);
+                for (int w = 0; w < nworkers; ++w) {
+                    workers.emplace_back([&]() {
+                        auto ws = std::make_unique<WorkerScratch>();
+                        while (true) {
+                            uint32_t idx = 0;
+                            {
+                                std::unique_lock<std::mutex> lk(mtx);
+                                cv_worker.wait(lk, [&]() {
+                                    return dec_err || write_err || next_claim >= nblocks || (next_claim - next_write) < max_inflight;
+                                });
+                                if (dec_err || write_err || next_claim >= nblocks) break;
+                                idx = next_claim++;
+                            }
+                            RawBuffer buf;
+                            if (!decompress_block(mm.data + blks[idx].off, blks[idx].sz, sub_threads,
+                                                  ref_ptr, ref_hash, blks[idx].read_off, buf, *ws)) {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                dec_err = true;
+                                cv_writer.notify_all();
+                                cv_worker.notify_all();
+                                break;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                ready_buf[idx] = std::move(buf);
+                                ready_flag[idx] = 1;
+                            }
+                            cv_writer.notify_one();
+                        }
+                    });
+                }
+
+                for (auto& t : workers) t.join();
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    cv_writer.notify_all();
+                }
+                writer_thr.join();
+                if (dec_err) ok = false;
+                if (write_err) {
+                    std::cerr << "Error: failed writing output file " << out_path << "\n";
+                    std::fclose(fout);
+                    return 1;
+                }
+            }
+
+            if (!ok) {
+                std::cerr << "Error: decompression failed\n";
+                std::fclose(fout);
+                return 1;
+            }
+            if (std::fclose(fout) != 0) {
+                std::cerr << "Error: failed writing output file " << out_path << "\n";
+                return 1;
+            }
+            return 0;
+        }
+
+        // Streaming fallback when input is non-regular (pipe/FIFO)
         const uint32_t batch_cap = static_cast<uint32_t>(std::max(1, threads));
         std::vector<std::unique_ptr<WorkerScratch>> scratch(batch_cap);
         uint64_t cum_reads = 0;
@@ -915,15 +1293,16 @@ int main(int argc, char** argv) {
                 uint32_t bsz = 0;
                 if (!fin.read(reinterpret_cast<char*>(&bsz), sizeof(bsz))) {
                     std::cerr << "Error: truncated block header " << (done_blocks + i) << "\n";
+                    std::fclose(fout);
                     return 1;
                 }
                 comp_batch[i].resize(bsz);
                 if (bsz > 0 && !fin.read(reinterpret_cast<char*>(comp_batch[i].data()), bsz)) {
                     std::cerr << "Error: truncated block " << (done_blocks + i) << "\n";
+                    std::fclose(fout);
                     return 1;
                 }
                 off_batch[i] = cum_reads;
-                // Peek num_reads from block header for globally unique @1..@N canonical IDs
                 const uint8_t* ptr = comp_batch[i].data();
                 if (bsz >= 6 && (ptr[0] == 0 || ptr[0] == 2)) {
                     size_t nr_off = 2 + ((ptr[1] & 128u) ? 8 : 0);
@@ -939,7 +1318,7 @@ int main(int argc, char** argv) {
                 if (!scratch[i]) scratch[i] = std::make_unique<WorkerScratch>();
             }
 
-            std::vector<std::vector<uint8_t>> dec_batch(nb);
+            std::vector<RawBuffer> dec_batch(nb);
             std::atomic<bool> ok{true};
             if (nb == 1 || threads == 1) {
                 for (uint32_t i = 0; i < nb; ++i) {
@@ -965,21 +1344,23 @@ int main(int argc, char** argv) {
 
             if (!ok) {
                 std::cerr << "Error: decompression failed\n";
+                std::fclose(fout);
                 return 1;
             }
             for (uint32_t i = 0; i < nb; ++i) {
-                if (!dec_batch[i].empty()) {
-                    fout.write(reinterpret_cast<const char*>(dec_batch[i].data()), dec_batch[i].size());
+                if (!write_all_fp(fout, dec_batch[i].data(), dec_batch[i].size())) {
+                    std::cerr << "Error: failed writing output file " << out_path << "\n";
+                    std::fclose(fout);
+                    return 1;
                 }
-            }
-            if (!fout) {
-                std::cerr << "Error: failed writing output file " << out_path << "\n";
-                return 1;
             }
             done_blocks += nb;
         }
 
-        fout.close();
+        if (std::fclose(fout) != 0) {
+            std::cerr << "Error: failed writing output file " << out_path << "\n";
+            return 1;
+        }
         return 0;
     } else {
         print_usage(argv[0]);
